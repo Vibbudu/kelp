@@ -33,10 +33,11 @@ impl FileLogger {
 
         let filepath = self.log_dir.join(filename);
 
+        const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
         // Auto-rotation: if file size > 5MB, rotate it
         if filepath.exists() {
             if let Ok(meta) = fs::metadata(&filepath) {
-                if meta.len() > 5 * 1024 * 1024 {
+                if meta.len() > MAX_LOG_BYTES {
                     let backup = self.log_dir.join(format!("{}.bak", filename));
                     let _ = fs::remove_file(&backup);
                     let _ = fs::rename(&filepath, &backup);
