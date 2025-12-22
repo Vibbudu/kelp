@@ -1,3 +1,5 @@
+//! Rotating file logger subscriber backed by tracing.
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
