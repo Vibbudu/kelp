@@ -65,3 +65,7 @@ Desktop.ini
 
 
 
+
+# Local profiling & flamegraphs
+flamegraph.svg
+perf.data*
