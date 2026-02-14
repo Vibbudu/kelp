@@ -32,13 +32,18 @@ impl Default for ResultCache {
 impl ResultCache {
     /// Creates a new ResultCache with the default capacity of 20 queries.
     pub fn new() -> Self {
+        Self::with_capacity(20)
+    }
+
+    /// Creates a ResultCache with a custom query capacity (minimum 1).
+    pub fn with_capacity(max_capacity: usize) -> Self {
         Self {
             inner: Mutex::new(CacheInner {
                 exact_results: HashMap::new(),
                 subset_files: HashMap::new(),
                 order: Vec::new(),
             }),
-            max_capacity: 20,
+            max_capacity: max_capacity.max(1),
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
         }
