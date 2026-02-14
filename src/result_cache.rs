@@ -1,3 +1,5 @@
+//! Bounded FIFO cache for recent search queries and candidate subsets.
+
 use crate::models::{FileMetadata, SearchResult};
 use std::collections::HashMap;
 use std::sync::Mutex;
