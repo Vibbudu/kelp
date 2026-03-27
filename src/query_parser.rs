@@ -90,5 +90,9 @@ mod tests {
         let q5 = parse_query("invoice excel");
         assert!(q5.semantic_extensions.is_some());
         assert_eq!(q5.terms, vec!["invoice".to_string()]);
+
+        let q6 = parse_query("   ");
+        assert_eq!(q6.extension_filter, None);
+        assert!(q6.terms.is_empty());
     }
 }
