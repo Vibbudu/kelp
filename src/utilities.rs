@@ -799,3 +799,14 @@ pub fn should_exclude_path(path: &Path, config: &crate::config::AppConfig) -> bo
 
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_data_dir_not_empty() {
+        let dir = get_app_data_dir();
+        assert!(!dir.as_os_str().is_empty());
+    }
+}
