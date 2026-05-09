@@ -23,6 +23,13 @@ pub struct ResultCache {
     pub misses: AtomicUsize,
 }
 
+impl ResultCache {
+    /// Returns (hits, misses) counters for cache diagnostics.
+    pub fn stats(&self) -> (usize, usize) {
+        (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
+    }
+}
+
 impl Default for ResultCache {
     fn default() -> Self {
         Self::new()
