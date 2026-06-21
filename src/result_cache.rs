@@ -72,7 +72,7 @@ impl ResultCache {
 
     /// Inserts a query along with its matched files and final ranked results.
     pub fn insert(&self, query: &str, files: Vec<FileMetadata>, results: Vec<SearchResult>) {
-        let query_lower = query.trim().to_lowercase();
+        let query_lower = query.trim().to_ascii_lowercase();
         if query_lower.is_empty() {
             return;
         }
