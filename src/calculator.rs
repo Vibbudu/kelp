@@ -1404,4 +1404,10 @@ mod tests {
         assert_eq!(evaluate_raw("255 in hex").unwrap().copy_value, "0xFF");
         assert_eq!(evaluate_raw("16 in binary").unwrap().copy_value, "0b10000");
     }
+
+    #[test]
+    fn test_distance_conversion_km_miles() {
+        let res = evaluate_raw("10 km to miles").unwrap();
+        assert!(res.copy_value.starts_with("6.21"));
+    }
 }
