@@ -1410,4 +1410,10 @@ mod tests {
         let res = evaluate_raw("10 km to miles").unwrap();
         assert!(res.copy_value.starts_with("6.21"));
     }
+
+    #[test]
+    fn test_percentage_of_query() {
+        let res = evaluate_raw("25% of 200").unwrap();
+        assert_eq!(res.copy_value, "50");
+    }
 }
