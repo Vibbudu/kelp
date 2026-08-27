@@ -1416,4 +1416,10 @@ mod tests {
         let res = evaluate_raw("25% of 200").unwrap();
         assert_eq!(res.copy_value, "50");
     }
+
+    #[test]
+    fn test_equals_prefix_math() {
+        let res = evaluate_raw("= 12 * 12").unwrap();
+        assert_eq!(res.copy_value, "144");
+    }
 }
