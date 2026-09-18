@@ -1422,4 +1422,10 @@ mod tests {
         let res = evaluate_raw("= 12 * 12").unwrap();
         assert_eq!(res.copy_value, "144");
     }
+
+    #[test]
+    fn test_whitespace_query_none() {
+        assert!(evaluate_raw("   ").is_none());
+        assert!(evaluate_raw("\t\n").is_none());
+    }
 }
