@@ -1428,4 +1428,10 @@ mod tests {
         assert!(evaluate_raw("   ").is_none());
         assert!(evaluate_raw("\t\n").is_none());
     }
+
+    #[test]
+    fn test_celsius_to_fahrenheit() {
+        let res = evaluate_raw("100 c to f").unwrap();
+        assert_eq!(res.copy_value, "212");
+    }
 }
