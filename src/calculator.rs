@@ -1434,4 +1434,10 @@ mod tests {
         let res = evaluate_raw("100 c to f").unwrap();
         assert_eq!(res.copy_value, "212");
     }
+
+    #[test]
+    fn test_hex_to_decimal() {
+        let res = evaluate_raw("0xff in dec").unwrap();
+        assert_eq!(res.copy_value, "255");
+    }
 }
