@@ -1440,4 +1440,10 @@ mod tests {
         let res = evaluate_raw("0xff in dec").unwrap();
         assert_eq!(res.copy_value, "255");
     }
+
+    #[test]
+    fn test_binary_to_decimal() {
+        let res = evaluate_raw("0b1010 in dec").unwrap();
+        assert_eq!(res.copy_value, "10");
+    }
 }
