@@ -1446,4 +1446,10 @@ mod tests {
         let res = evaluate_raw("0b1010 in dec").unwrap();
         assert_eq!(res.copy_value, "10");
     }
+
+    #[test]
+    fn test_format_negative_zero() {
+        assert_eq!(format_number(-0.0), "0");
+        assert_eq!(format_number(f64::NAN), "");
+    }
 }
