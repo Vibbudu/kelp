@@ -1452,4 +1452,9 @@ mod tests {
         assert_eq!(format_number(-0.0), "0");
         assert_eq!(format_number(f64::NAN), "");
     }
+
+    #[test]
+    fn test_commas_skip_scientific() {
+        assert_eq!(format_number_with_commas("1.23e+10"), "1.23e+10");
+    }
 }
