@@ -1457,4 +1457,10 @@ mod tests {
     fn test_commas_skip_scientific() {
         assert_eq!(format_number_with_commas("1.23e+10"), "1.23e+10");
     }
+
+    #[test]
+    fn test_data_unit_mb_to_gb() {
+        let res = evaluate_raw("1024 mb to gb").unwrap();
+        assert_eq!(res.copy_value, "1");
+    }
 }
