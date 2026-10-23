@@ -1,6 +1,7 @@
 use crate::models::{FileMetadata, FileType, SearchResult};
 
 #[derive(Debug, Clone, PartialEq)]
+/// Structured result returned by [`evaluate_raw`] before UI formatting.
 pub struct CalcOutput {
     pub display_title: String,
     pub subtitle: String,
