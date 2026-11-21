@@ -35,23 +35,36 @@ impl FileWatcher {
             match res {
                 Ok(event) => {
                     for path in event.paths {
-                        if should_exclude_path(&path, &config_c) {
-                            continue;
-                        }
-                        let exists = path.exists();
                         match event.kind {
-                            EventKind::Create(_) | EventKind::Modify(_) => {
-                                if exists {
-                                    let _ = raw_tx.send((path, false));
-                                }
-                            }
                             EventKind::Remove(_) => {
+                                if crate::utilities::should_exclude_path_lexical(&path, &config_c) {
+                                    continue;
+                                }
                                 let _ = raw_tx.send((path, true));
                             }
-                            _ => {
-                                if exists {
+                            EventKind::Create(_) | EventKind::Modify(_) => {
+                                if path.exists() {
+                                    if should_exclude_path(&path, &config_c) {
+                                        continue;
+                                    }
                                     let _ = raw_tx.send((path, false));
                                 } else {
+                                    if crate::utilities::should_exclude_path_lexical(&path, &config_c) {
+                                        continue;
+                                    }
+                                    let _ = raw_tx.send((path, true));
+                                }
+                            }
+                            _ => {
+                                if path.exists() {
+                                    if should_exclude_path(&path, &config_c) {
+                                        continue;
+                                    }
+                                    let _ = raw_tx.send((path, false));
+                                } else {
+                                    if crate::utilities::should_exclude_path_lexical(&path, &config_c) {
+                                        continue;
+                                    }
                                     let _ = raw_tx.send((path, true));
                                 }
                             }

@@ -23,9 +23,9 @@ pub fn get_known_folder(folder_id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::SHGetKnownFolderPath;
     unsafe {
         if let Ok(path_ptr) = SHGetKnownFolderPath(folder_id, windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG(0), None) {
-            let path_str = path_ptr.to_string().ok()?;
+            let path_str = path_ptr.to_string().ok();
             windows::Win32::System::Com::CoTaskMemFree(Some(path_ptr.0 as *const _));
-            Some(PathBuf::from(path_str))
+            path_str.map(PathBuf::from)
         } else {
             None
         }
@@ -173,8 +173,13 @@ pub fn generate_image_thumbnail_base64(path: &str, max_width: u32, max_height: u
     Ok(to_base64(&png_bytes))
 }
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// High-performance Windows icon extractor.
-/// Convers standard desktop HICON resources to compact PNG byte buffers using Windows GDI and the image crate.
+/// Converts standard desktop HICON resources to compact PNG byte buffers using Windows GDI and the image crate.
 pub fn extract_icon_to_png(path: &str, is_dir: bool, ext: &str) -> Option<Vec<u8>> {
     use windows::Win32::UI::Shell::{SHGetFileInfoW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHFILEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo};
@@ -196,7 +201,10 @@ pub fn extract_icon_to_png(path: &str, is_dir: bool, ext: &str) -> Option<Vec<u8
         flags |= SHGFI_USEFILEATTRIBUTES;
         file_attributes = FILE_ATTRIBUTE_DIRECTORY.0;
         path_wide = "C:\\dummy_folder".encode_utf16().chain(std::iter::once(0)).collect();
-    } else if !ext.is_empty() && !path.ends_with(".exe") && !path.ends_with(".lnk") {
+    } else if !ext.is_empty()
+        && !ends_with_ignore_ascii_case(path, ".exe")
+        && !ends_with_ignore_ascii_case(path, ".lnk")
+    {
         flags |= SHGFI_USEFILEATTRIBUTES;
         let dummy_name = format!("dummy.{}", ext);
         path_wide = dummy_name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -233,50 +241,78 @@ pub fn extract_icon_to_png(path: &str, is_dir: bool, ext: &str) -> Option<Vec<u8
                 let width = bmp.bmWidth;
                 let height = bmp.bmHeight;
 
-                let hdc = CreateCompatibleDC(None);
-                if hdc.0 as usize != 0 {
-                    let mut bmi = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: width,
-                            biHeight: -height, // top-down bitmap
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: 0, // BI_RGB
+                if width > 0 && height > 0 && width <= 1024 && height <= 1024 {
+                    let hdc = CreateCompatibleDC(None);
+                    if hdc.0 as usize != 0 {
+                        let mut bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: width,
+                                biHeight: -height, // top-down bitmap
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: 0, // BI_RGB
+                                ..Default::default()
+                            },
                             ..Default::default()
-                        },
-                        ..Default::default()
-                    };
+                        };
 
-                    let mut buffer = vec![0u8; (width * height * 4) as usize];
-                    let get_bits_res = GetDIBits(
-                        hdc,
-                        icon_info.hbmColor,
-                        0,
-                        height as u32,
-                        Some(buffer.as_mut_ptr() as *mut _),
-                        &mut bmi,
-                        DIB_RGB_COLORS,
-                    );
+                        let buf_len = (width as usize) * (height as usize) * 4;
+                        let mut buffer = vec![0u8; buf_len];
+                        let get_bits_res = GetDIBits(
+                            hdc,
+                            icon_info.hbmColor,
+                            0,
+                            height as u32,
+                            Some(buffer.as_mut_ptr() as *mut _),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        );
 
-                    if get_bits_res > 0 {
-                        // Swap BGRA (Windows DIB format) to RGBA (PNG format)
-                        for chunk in buffer.chunks_mut(4) {
-                            if chunk.len() == 4 {
+                        if get_bits_res > 0 {
+                            let mut has_alpha = false;
+                            // Swap BGRA (Windows DIB format) to RGBA (PNG format)
+                            for chunk in buffer.chunks_exact_mut(4) {
                                 let b = chunk[0];
                                 chunk[0] = chunk[2];
                                 chunk[2] = b;
+                                if chunk[3] != 0 {
+                                    has_alpha = true;
+                                }
+                            }
+
+                            // Legacy non-alpha icons leave alpha bytes at 0; derive alpha from hbmMask
+                            if !has_alpha && icon_info.hbmMask.0 as usize != 0 {
+                                let mut mask_buf = vec![0u8; buf_len];
+                                let mask_res = GetDIBits(
+                                    hdc,
+                                    icon_info.hbmMask,
+                                    0,
+                                    height as u32,
+                                    Some(mask_buf.as_mut_ptr() as *mut _),
+                                    &mut bmi,
+                                    DIB_RGB_COLORS,
+                                );
+                                if mask_res > 0 {
+                                    for (px, mask_px) in buffer.chunks_exact_mut(4).zip(mask_buf.chunks_exact(4)) {
+                                        px[3] = if mask_px[0] == 0 { 255 } else { 0 };
+                                    }
+                                } else {
+                                    for px in buffer.chunks_exact_mut(4) {
+                                        px[3] = 255;
+                                    }
+                                }
+                            }
+
+                            // Encode RGBA buffer into PNG bytes using in-memory encoder
+                            let mut bytes = Vec::new();
+                            let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                            if encoder.write_image(&buffer, width as u32, height as u32, image::ColorType::Rgba8).is_ok() {
+                                png_bytes = Some(bytes);
                             }
                         }
-
-                        // Encode RGBA buffer into PNG bytes using in-memory encoder
-                        let mut bytes = Vec::new();
-                        let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-                        if encoder.write_image(&buffer, width as u32, height as u32, image::ColorType::Rgba8).is_ok() {
-                            png_bytes = Some(bytes);
-                        }
+                        let _ = DeleteDC(hdc);
                     }
-                    let _ = DeleteDC(hdc);
                 }
             }
             if icon_info.hbmColor.0 as usize != 0 {
@@ -328,48 +364,48 @@ pub fn extract_shell_item_icon(path: &str) -> Option<Vec<u8>> {
             let width = bmp.bmWidth;
             let height = bmp.bmHeight;
 
-            let hdc = CreateCompatibleDC(None);
-            if hdc.0 as usize != 0 {
-                let mut bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: width,
-                        biHeight: -height,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: 0,
+            if width > 0 && height > 0 && width <= 1024 && height <= 1024 {
+                let hdc = CreateCompatibleDC(None);
+                if hdc.0 as usize != 0 {
+                    let mut bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: width,
+                            biHeight: -height,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: 0,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                };
+                    };
 
-                let mut buffer = vec![0u8; (width * height * 4) as usize];
-                let get_bits_res = GetDIBits(
-                    hdc,
-                    hbitmap,
-                    0,
-                    height as u32,
-                    Some(buffer.as_mut_ptr() as *mut _),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
+                    let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
+                    let get_bits_res = GetDIBits(
+                        hdc,
+                        hbitmap,
+                        0,
+                        height as u32,
+                        Some(buffer.as_mut_ptr() as *mut _),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
 
-                if get_bits_res > 0 {
-                    for chunk in buffer.chunks_mut(4) {
-                        if chunk.len() == 4 {
+                    if get_bits_res > 0 {
+                        for chunk in buffer.chunks_exact_mut(4) {
                             let b = chunk[0];
                             chunk[0] = chunk[2];
                             chunk[2] = b;
                         }
-                    }
 
-                    let mut bytes = Vec::new();
-                    let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-                    if encoder.write_image(&buffer, width as u32, height as u32, image::ColorType::Rgba8).is_ok() {
-                        png_bytes = Some(bytes);
+                        let mut bytes = Vec::new();
+                        let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+                        if encoder.write_image(&buffer, width as u32, height as u32, image::ColorType::Rgba8).is_ok() {
+                            png_bytes = Some(bytes);
+                        }
                     }
+                    let _ = DeleteDC(hdc);
                 }
-                let _ = DeleteDC(hdc);
             }
         }
         let _ = DeleteObject(HGDIOBJ(hbitmap.0));
@@ -377,26 +413,34 @@ pub fn extract_shell_item_icon(path: &str) -> Option<Vec<u8>> {
     }
 }
 
+const MAX_ICON_CACHE_ENTRIES: usize = 512;
+
+fn store_icon_in_cache(cache: &Mutex<HashMap<String, String>>, key: String, value: String) {
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if guard.len() >= MAX_ICON_CACHE_ENTRIES && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, value);
+}
+
 /// Retrieves and caches file/folder icons in-memory, resolving shortcuts to target executables.
 /// Handles shell:AppsFolder paths (UWP/Store apps) and provides fallback icons.
 pub fn get_icon_cached(metadata: &crate::models::FileMetadata) -> String {
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    
+
     let is_dir = metadata.file_type == crate::models::FileType::Folder;
     let is_shell_app = metadata.full_path.starts_with("shell:");
+    let is_lnk = ends_with_ignore_ascii_case(&metadata.full_path, ".lnk");
+    let is_app_or_lnk = metadata.file_type == crate::models::FileType::Application || is_lnk;
+
+    // Build cache key before doing any COM/disk I/O so hits stay purely in-memory
     let key = if is_dir {
         "folder".to_string()
-    } else if is_shell_app {
-        // UWP/Store apps use shell:AppsFolder paths — cache by the full shell path
-        metadata.full_path.clone()
-    } else if metadata.file_type == crate::models::FileType::Application || metadata.full_path.ends_with(".lnk") {
-        if metadata.full_path.ends_with(".lnk") {
-            resolve_lnk(Path::new(&metadata.full_path))
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| metadata.full_path.clone())
-        } else {
-            metadata.full_path.clone()
-        }
+    } else if is_shell_app || is_app_or_lnk {
+        metadata.full_path.to_lowercase()
     } else {
         metadata.extension.to_lowercase()
     };
@@ -412,15 +456,22 @@ pub fn get_icon_cached(metadata: &crate::models::FileMetadata) -> String {
         }
     }
 
-    // Cache miss: extract and encode
+    // Cache miss: resolve shortcut target only when needed
+    let resolved_path = if is_lnk {
+        resolve_lnk(Path::new(&metadata.full_path))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| metadata.full_path.clone())
+    } else {
+        metadata.full_path.clone()
+    };
+
     let extracted = if is_dir {
         extract_icon_to_png("folder", true, "")
     } else if is_shell_app {
-        // Try extracting high-res shell item icon first, fallback to generic app icon
         extract_shell_item_icon(&metadata.full_path)
             .or_else(|| extract_icon_to_png("app.exe", false, "exe"))
-    } else if key.ends_with(".exe") {
-        extract_icon_to_png(&key, false, "")
+    } else if ends_with_ignore_ascii_case(&resolved_path, ".exe") {
+        extract_icon_to_png(&resolved_path, false, "")
     } else {
         extract_icon_to_png(&metadata.full_path, false, &metadata.extension)
     };
@@ -439,13 +490,7 @@ pub fn get_icon_cached(metadata: &crate::models::FileMetadata) -> String {
     };
 
     // Store in cache (even if empty, to prevent repeat failures)
-    {
-        let mut guard = match cache.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.insert(key, base64_str.clone());
-    }
+    store_icon_in_cache(cache, key, base64_str.clone());
 
     base64_str
 }
@@ -453,7 +498,7 @@ pub fn get_icon_cached(metadata: &crate::models::FileMetadata) -> String {
 /// Retrieves and caches an application icon from an executable file path.
 pub fn get_icon_from_exe_path(exe_path: &str) -> Option<String> {
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = exe_path.to_string();
+    let key = exe_path.to_lowercase();
     {
         let guard = match cache.lock() {
             Ok(g) => g,
@@ -463,19 +508,17 @@ pub fn get_icon_from_exe_path(exe_path: &str) -> Option<String> {
             if !base64.is_empty() {
                 return Some(base64.clone());
             }
+            return None;
         }
     }
 
     let extracted = extract_icon_to_png(exe_path, false, "");
     if let Some(png_bytes) = extracted {
         let base64_str = to_base64(&png_bytes);
-        let mut guard = match cache.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.insert(key, base64_str.clone());
+        store_icon_in_cache(cache, key, base64_str.clone());
         Some(base64_str)
     } else {
+        store_icon_in_cache(cache, key, String::new());
         None
     }
 }
@@ -568,18 +611,55 @@ pub fn is_excluded_dir_name(name: &str) -> bool {
 
 /// Checks if a path falls under any of the user-configured excluded paths.
 pub fn is_path_in_user_exclusions(path_str: &str, excluded_paths: &[String]) -> bool {
+    if excluded_paths.is_empty() {
+        return false;
+    }
     let path_norm = path_str.replace('/', "\\").to_lowercase();
+    is_path_norm_in_user_exclusions(&path_norm, excluded_paths)
+}
+
+fn is_path_norm_in_user_exclusions(path_norm: &str, excluded_paths: &[String]) -> bool {
     for excl in excluded_paths {
         if excl.is_empty() {
             continue;
         }
         let expanded = expand_env_vars(excl).replace('/', "\\").to_lowercase();
         let trimmed = expanded.trim_end_matches('\\');
-        if path_norm == trimmed || path_norm.starts_with(&format!("{}\\", trimmed)) {
+        if path_norm == trimmed
+            || (path_norm.starts_with(trimmed)
+                && path_norm.as_bytes().get(trimmed.len()) == Some(&b'\\'))
+        {
             return true;
         }
     }
     false
+}
+
+const SYSTEM_PATH_EXCLUSIONS_LOWER: &[&str] = &[
+    "\\node_modules\\",
+    "\\.git\\",
+    "\\target\\",
+    "\\appdata\\local\\temp",
+    "\\appdata\\roaming\\npm-cache",
+    "\\.cargo\\",
+    "\\.rustup\\",
+    "\\$recycle.bin",
+    "\\system volume information",
+    "\\local settings\\temporary internet files",
+    "\\windows\\winsxs",
+    "\\windows\\system32",
+    "\\documents\\my music",
+    "\\documents\\my pictures",
+    "\\documents\\my videos",
+    "\\my documents",
+    "\\application data",
+    "\\local settings",
+];
+
+fn has_excluded_path_substring(path_norm_lower: &str) -> bool {
+    SYSTEM_PATH_EXCLUSIONS_LOWER
+        .iter()
+        .any(|excl| path_norm_lower.contains(excl))
 }
 
 /// Fast single-pass filter for WalkDir entry pruning.
@@ -600,35 +680,21 @@ pub fn should_exclude_dir_entry(entry: &walkdir::DirEntry, config: &crate::confi
 
     let path = entry.path();
     let path_str = path.to_string_lossy();
+    let path_norm = path_str.replace('/', "\\").to_lowercase();
 
     // Prune Temp folder under AppData\Local
-    if is_dir && file_name.eq_ignore_ascii_case("temp") && path_str.to_lowercase().contains("appdata\\local") {
+    if is_dir && file_name.eq_ignore_ascii_case("temp") && path_norm.contains("appdata\\local") {
         return true;
     }
 
     // 2. Prune user-configured excluded paths
-    if is_path_in_user_exclusions(&path_str, &config.excluded_paths) {
+    if !config.excluded_paths.is_empty() && is_path_norm_in_user_exclusions(&path_norm, &config.excluded_paths) {
         return true;
     }
 
-    // 3. Substring checks for deep nested paths
-    let exclusions = [
-        "\\node_modules\\",
-        "\\.git\\",
-        "\\target\\",
-        "\\AppData\\Roaming\\npm-cache",
-        "\\.cargo\\",
-        "\\.rustup\\",
-        "\\$RECYCLE.BIN",
-        "\\System Volume Information",
-        "\\Local Settings\\Temporary Internet Files",
-        "\\Windows\\WinSxS",
-        "\\Windows\\System32",
-    ];
-    for excl in &exclusions {
-        if path_str.contains(excl) {
-            return true;
-        }
+    // 3. Case-insensitive substring checks for deep nested paths
+    if has_excluded_path_substring(&path_norm) {
+        return true;
     }
 
     // 4. Windows file attributes check (prunes reparse points/junctions and hidden/system directories)
@@ -652,8 +718,8 @@ pub fn should_exclude_dir_entry(entry: &walkdir::DirEntry, config: &crate::confi
             return true;
         }
         if let Some(ext) = path.extension() {
-            let ext_str = ext.to_string_lossy().to_lowercase();
-            if !config.supported_extensions.contains(&ext_str) {
+            let ext_str = ext.to_string_lossy();
+            if !config.supported_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext_str)) {
                 return true;
             }
         } else {
@@ -664,47 +730,37 @@ pub fn should_exclude_dir_entry(entry: &walkdir::DirEntry, config: &crate::confi
     false
 }
 
-/// Shared path exclusion logic for indexing and file watching against AppConfig.
-/// Returns true if the path should be excluded.
-pub fn should_exclude_path(path: &Path, config: &crate::config::AppConfig) -> bool {
+/// Lexical-only exclusion check that does not touch the filesystem.
+/// Used for watcher remove/rename events where the old path no longer exists on disk.
+pub fn should_exclude_path_lexical(path: &Path, config: &crate::config::AppConfig) -> bool {
     let path_str = path.to_string_lossy();
+    let path_norm = path_str.replace('/', "\\").to_lowercase();
 
-    if let Some(name) = path.file_name() {
-        let name_str = name.to_string_lossy();
-        if is_excluded_dir_name(&name_str) {
-            return true;
-        }
-    }
-
-    if is_path_in_user_exclusions(&path_str, &config.excluded_paths) {
+    if !config.excluded_paths.is_empty() && is_path_norm_in_user_exclusions(&path_norm, &config.excluded_paths) {
         return true;
     }
 
-    let exclusions = [
-        "\\node_modules\\",
-        "\\.git\\",
-        "\\target\\",
-        "\\AppData\\Local\\Temp",
-        "\\AppData\\Roaming\\npm-cache",
-        "\\.cargo\\",
-        "\\.rustup\\",
-        "\\$RECYCLE.BIN",
-        "\\System Volume Information",
-        "\\Local Settings\\Temporary Internet Files",
-        "\\Windows\\WinSxS",
-        "\\Windows\\System32",
-        "\\Documents\\My Music",
-        "\\Documents\\My Pictures",
-        "\\Documents\\My Videos",
-        "\\My Documents",
-        "\\Application Data",
-        "\\Local Settings",
-    ];
+    if has_excluded_path_substring(&path_norm) {
+        return true;
+    }
 
-    for excl in &exclusions {
-        if path_str.contains(excl) {
-            return true;
+    // Check parent components for excluded directory names
+    for ancestor in path.ancestors().skip(1) {
+        if let Some(name) = ancestor.file_name() {
+            if is_excluded_dir_name(&name.to_string_lossy()) {
+                return true;
+            }
         }
+    }
+
+    false
+}
+
+/// Shared path exclusion logic for indexing and file watching against AppConfig.
+/// Returns true if the path should be excluded.
+pub fn should_exclude_path(path: &Path, config: &crate::config::AppConfig) -> bool {
+    if should_exclude_path_lexical(path, config) {
+        return true;
     }
 
     #[cfg(target_os = "windows")]
@@ -721,10 +777,22 @@ pub fn should_exclude_path(path: &Path, config: &crate::config::AppConfig) -> bo
         }
 
         let is_dir = sym_meta.is_dir();
-        if !is_dir {
+        if is_dir {
+            if let Some(name) = path.file_name() {
+                if is_excluded_dir_name(&name.to_string_lossy()) {
+                    return true;
+                }
+            }
+        } else {
+            if let Some(name) = path.file_name() {
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("~$") || name_str.starts_with('.') {
+                    return true;
+                }
+            }
             if let Some(ext) = path.extension() {
-                let ext_str = ext.to_string_lossy().to_lowercase();
-                if !config.supported_extensions.contains(&ext_str) {
+                let ext_str = ext.to_string_lossy();
+                if !config.supported_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext_str)) {
                     return true;
                 }
             } else {
@@ -735,10 +803,16 @@ pub fn should_exclude_path(path: &Path, config: &crate::config::AppConfig) -> bo
 
     #[cfg(not(target_os = "windows"))]
     {
-        if !path.is_dir() {
+        if path.is_dir() {
+            if let Some(name) = path.file_name() {
+                if is_excluded_dir_name(&name.to_string_lossy()) {
+                    return true;
+                }
+            }
+        } else {
             if let Some(ext) = path.extension() {
-                let ext_str = ext.to_string_lossy().to_lowercase();
-                if !config.supported_extensions.contains(&ext_str) {
+                let ext_str = ext.to_string_lossy();
+                if !config.supported_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext_str)) {
                     return true;
                 }
             } else {
