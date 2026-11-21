@@ -756,7 +756,10 @@ fn split_value_and_unit(s: &str) -> Option<(f64, &str)> {
 fn try_unit_conversion(q: &str) -> Option<CalcOutput> {
     let lower = q.to_lowercase();
     for sep in [" to ", " -> ", " as ", " in "] {
-        for (idx, _) in lower.match_indices(sep) {
+        let mut search_from = 0;
+        while let Some(rel_idx) = lower[search_from..].find(sep) {
+            let idx = search_from + rel_idx;
+            search_from = idx + 1;
             let left = &lower[..idx];
             let right = lower[idx + sep.len()..].trim();
 

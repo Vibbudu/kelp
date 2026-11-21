@@ -635,11 +635,10 @@ fn is_path_norm_in_user_exclusions(path_norm: &str, excluded_paths: &[String]) -
     false
 }
 
-const SYSTEM_PATH_EXCLUSIONS_LOWER: &[&str] = &[
+const DIR_ENTRY_EXCLUSIONS_LOWER: &[&str] = &[
     "\\node_modules\\",
     "\\.git\\",
     "\\target\\",
-    "\\appdata\\local\\temp",
     "\\appdata\\roaming\\npm-cache",
     "\\.cargo\\",
     "\\.rustup\\",
@@ -648,6 +647,10 @@ const SYSTEM_PATH_EXCLUSIONS_LOWER: &[&str] = &[
     "\\local settings\\temporary internet files",
     "\\windows\\winsxs",
     "\\windows\\system32",
+];
+
+const EXTRA_PATH_EXCLUSIONS_LOWER: &[&str] = &[
+    "\\appdata\\local\\temp",
     "\\documents\\my music",
     "\\documents\\my pictures",
     "\\documents\\my videos",
@@ -656,10 +659,17 @@ const SYSTEM_PATH_EXCLUSIONS_LOWER: &[&str] = &[
     "\\local settings",
 ];
 
-fn has_excluded_path_substring(path_norm_lower: &str) -> bool {
-    SYSTEM_PATH_EXCLUSIONS_LOWER
+fn has_dir_entry_exclusion_substring(path_norm_lower: &str) -> bool {
+    DIR_ENTRY_EXCLUSIONS_LOWER
         .iter()
         .any(|excl| path_norm_lower.contains(excl))
+}
+
+fn has_excluded_path_substring(path_norm_lower: &str) -> bool {
+    has_dir_entry_exclusion_substring(path_norm_lower)
+        || EXTRA_PATH_EXCLUSIONS_LOWER
+            .iter()
+            .any(|excl| path_norm_lower.contains(excl))
 }
 
 /// Fast single-pass filter for WalkDir entry pruning.
@@ -693,7 +703,7 @@ pub fn should_exclude_dir_entry(entry: &walkdir::DirEntry, config: &crate::confi
     }
 
     // 3. Case-insensitive substring checks for deep nested paths
-    if has_excluded_path_substring(&path_norm) {
+    if has_dir_entry_exclusion_substring(&path_norm) {
         return true;
     }
 
