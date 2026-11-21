@@ -12,6 +12,80 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+fn build_file_metadata(path: &Path) -> Option<FileMetadata> {
+    if !path.exists() {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    let is_dir = metadata.is_dir();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+
+    let extension = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|e| e.to_string_lossy().to_string().to_lowercase())
+            .unwrap_or_default()
+    };
+
+    if extension == "lnk"
+        && name.len() >= 4
+        && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lnk")
+    {
+        name.truncate(name.len() - 4);
+    }
+
+    let parent = path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let size = if is_dir { 0 } else { metadata.len() as i64 };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let file_type = if is_dir {
+        crate::models::FileType::Folder
+    } else if extension == "exe" {
+        crate::models::FileType::Application
+    } else if extension == "lnk" {
+        if let Some(target) = crate::utilities::resolve_lnk(path) {
+            if target
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
+            {
+                crate::models::FileType::Application
+            } else {
+                crate::models::FileType::Shortcut
+            }
+        } else {
+            crate::models::FileType::Shortcut
+        }
+    } else {
+        crate::models::FileType::File
+    };
+
+    Some(FileMetadata {
+        id: None,
+        name,
+        extension,
+        parent_folder: parent,
+        full_path: path.to_string_lossy().to_string(),
+        modified_date: modified,
+        size,
+        file_type,
+    })
+}
+
 pub struct UIBridge {
     _storage: Storage,
     learning: Arc<LearningEngine>,
@@ -54,6 +128,7 @@ impl UIBridge {
         let paths_bg = paths_to_watch.to_vec();
         let storage_bg = storage.clone();
         let index_bg = Arc::clone(&index);
+        let cache_bg = Arc::clone(&cache);
         let config_thread = config_c.clone();
         let is_initial = index.len() == 0;
         let is_indexing = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -73,6 +148,7 @@ impl UIBridge {
                         info!("Background indexing finished. Total: {} items.", count);
                         if let Ok(new_files) = storage_bg.load_all_files() {
                             index_bg.rebuild(new_files);
+                            cache_bg.clear();
                         }
                     }
                     Err(e) => {
@@ -96,82 +172,16 @@ impl UIBridge {
             while let Some(event) = rx.recv().await {
                 match event {
                     WatcherEvent::CreatedOrModified(path) => {
-                        if !path.exists() {
-                            continue;
-                        }
                         let storage = watcher_storage.clone();
                         let idx = Arc::clone(&watcher_index);
                         let query_cache = Arc::clone(&watcher_cache);
 
                         tokio::task::spawn_blocking(move || {
-                            if let Ok(metadata) = std::fs::metadata(&path) {
-                                let is_dir = metadata.is_dir();
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                if name.is_empty() {
-                                    return;
-                                }
-
-                                let extension = if is_dir {
-                                    String::new()
-                                } else {
-                                    path.extension()
-                                        .map(|e| e.to_string_lossy().to_string().to_lowercase())
-                                        .unwrap_or_default()
-                                };
-
-                                let parent = path
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                let size = if is_dir { 0 } else { metadata.len() as i64 };
-                                let modified = metadata
-                                    .modified()
-                                    .ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs() as i64)
-                                    .unwrap_or(0);
-
-                                let file_type = if is_dir {
-                                    crate::models::FileType::Folder
-                                } else if extension == "exe" {
-                                    crate::models::FileType::Application
-                                } else if extension == "lnk" {
-                                    if let Some(target) = crate::utilities::resolve_lnk(&path) {
-                                        if target.extension().is_some_and(|ext| ext == "exe") {
-                                            crate::models::FileType::Application
-                                        } else {
-                                            crate::models::FileType::Shortcut
-                                        }
-                                    } else {
-                                        crate::models::FileType::Shortcut
-                                    }
-                                } else {
-                                    crate::models::FileType::File
-                                };
-
-                                let file_meta = FileMetadata {
-                                    id: None,
-                                    name,
-                                    extension,
-                                    parent_folder: parent,
-                                    full_path: path.to_string_lossy().to_string(),
-                                    modified_date: modified,
-                                    size,
-                                    file_type,
-                                };
-
-                                // Update SQLite
+                            if let Some(file_meta) = build_file_metadata(&path) {
                                 if let Err(e) = storage.save_file(&file_meta) {
                                     error!("Failed to save watched file: {:?}", e);
                                 }
-
-                                // Update Memory Index
                                 idx.add_or_update(file_meta);
-
-                                // Invalidate query cache
                                 query_cache.clear();
                             }
                         });
@@ -183,77 +193,12 @@ impl UIBridge {
 
                         tokio::task::spawn_blocking(move || {
                             let mut batch_to_save = Vec::new();
-
                             for path in created_or_modified {
-                                if !path.exists() {
-                                    continue;
-                                }
-                                if let Ok(metadata) = std::fs::metadata(&path) {
-                                    let is_dir = metadata.is_dir();
-                                    let mut name = path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    if name.is_empty() {
-                                        continue;
-                                    }
-
-                                    let extension = if is_dir {
-                                        String::new()
-                                    } else {
-                                        path.extension()
-                                            .map(|e| e.to_string_lossy().to_string().to_lowercase())
-                                            .unwrap_or_default()
-                                    };
-
-                                    if extension == "lnk" && name.to_lowercase().ends_with(".lnk") {
-                                        name = name[..name.len() - 4].to_string();
-                                    }
-
-                                    let parent = path
-                                        .parent()
-                                        .map(|p| p.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    let size = if is_dir { 0 } else { metadata.len() as i64 };
-                                    let modified = metadata
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0);
-
-                                    let file_type = if is_dir {
-                                        crate::models::FileType::Folder
-                                    } else if extension == "exe" {
-                                        crate::models::FileType::Application
-                                    } else if extension == "lnk" {
-                                        if let Some(target) = crate::utilities::resolve_lnk(&path) {
-                                            if target.extension().is_some_and(|ext| ext == "exe") {
-                                                crate::models::FileType::Application
-                                            } else {
-                                                crate::models::FileType::Shortcut
-                                            }
-                                        } else {
-                                            crate::models::FileType::Shortcut
-                                        }
-                                    } else {
-                                        crate::models::FileType::File
-                                    };
-
-                                    batch_to_save.push(FileMetadata {
-                                        id: None,
-                                        name,
-                                        extension,
-                                        parent_folder: parent,
-                                        full_path: path.to_string_lossy().to_string(),
-                                        modified_date: modified,
-                                        size,
-                                        file_type,
-                                    });
+                                if let Some(meta) = build_file_metadata(&path) {
+                                    batch_to_save.push(meta);
                                 }
                             }
 
-                            // 1. Batch write to SQLite and update MemoryIndex
                             if !batch_to_save.is_empty() {
                                 if let Err(e) = storage.save_files(&batch_to_save) {
                                     error!("Failed to save batch watched files: {:?}", e);
@@ -261,16 +206,17 @@ impl UIBridge {
                                 idx.add_or_update_batch(batch_to_save);
                             }
 
-                            // 2. Batch delete from SQLite and update MemoryIndex
                             if !deleted.is_empty() {
-                                let deleted_strings: Vec<String> = deleted.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                                let deleted_strings: Vec<String> = deleted
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .collect();
                                 for path_str in &deleted_strings {
                                     let _ = storage.delete_folder_recursive(path_str);
                                 }
                                 idx.remove_prefix_batch(&deleted_strings);
                             }
 
-                            // 3. Clear cache once for the entire batch
                             query_cache.clear();
                         });
                     }
@@ -368,7 +314,7 @@ impl UIBridge {
                             id: None,
                             name: format!("{} (PID: {})", p.name, p.pid),
                             extension: String::new(),
-                            parent_folder: format!("{} — Terminate Application", p.title),
+                            parent_folder: format!("{} - Terminate Application", p.title),
                             full_path: format!("kill://{}", p.pid),
                             modified_date: 0,
                             size: 0,
@@ -403,7 +349,7 @@ impl UIBridge {
                             id: None,
                             name: w.title.clone(),
                             extension: "SwitchWindow".to_string(),
-                            parent_folder: format!("{} (PID: {}) — Switch to Window", w.name, w.pid),
+                            parent_folder: format!("{} (PID: {}) - Switch to Window", w.name, w.pid),
                             full_path: format!("focus://{}", w.hwnd),
                             modified_date: 0,
                             size: 0,
@@ -490,8 +436,8 @@ impl UIBridge {
             }
         });
 
-        // 3. Dynamic Quality Filtering based on query length
-        let q_len = query.raw.len();
+        // 3. Dynamic Quality Filtering based on query character length
+        let q_len = query.raw.chars().count();
         let threshold = if q_len <= 2 {
             0.2
         } else if q_len <= 4 {
@@ -507,47 +453,47 @@ impl UIBridge {
         // 3b. Evaluate Quick Developer & Productivity Tools
         let tool_results = crate::quick_tools::evaluate_quick_tool(trimmed);
 
+        // Read config once for shortcuts and result limit
+        let cfg = self.get_config();
+
         // 3c. Website Shortcuts Matching
         let mut exact_shortcuts = Vec::new();
         let mut prefix_shortcuts = Vec::new();
-        {
-            let cfg = self.get_config();
-            for sc in &cfg.web_shortcuts {
-                if sc.alias.eq_ignore_ascii_case(trimmed) {
-                    exact_shortcuts.push(SearchResult {
-                        metadata: crate::models::FileMetadata {
-                            id: None,
-                            name: sc.name.clone(),
-                            extension: String::new(),
-                            parent_folder: format!("{} (Website Shortcut)", sc.url),
-                            full_path: sc.url.clone(),
-                            modified_date: 0,
-                            size: 0,
-                            file_type: crate::models::FileType::Shortcut,
-                        },
-                        score: 1.0,
-                        match_type: "WebShortcut".to_string(),
-                        icon_base64: None,
-                    });
-                } else if sc.alias.to_lowercase().starts_with(&lower)
-                    || (lower.len() >= 2 && sc.name.to_lowercase().starts_with(&lower))
-                {
-                    prefix_shortcuts.push(SearchResult {
-                        metadata: crate::models::FileMetadata {
-                            id: None,
-                            name: sc.name.clone(),
-                            extension: String::new(),
-                            parent_folder: format!("{} (Website Shortcut)", sc.url),
-                            full_path: sc.url.clone(),
-                            modified_date: 0,
-                            size: 0,
-                            file_type: crate::models::FileType::Shortcut,
-                        },
-                        score: 0.85,
-                        match_type: "WebShortcut".to_string(),
-                        icon_base64: None,
-                    });
-                }
+        for sc in &cfg.web_shortcuts {
+            if sc.alias.eq_ignore_ascii_case(trimmed) {
+                exact_shortcuts.push(SearchResult {
+                    metadata: crate::models::FileMetadata {
+                        id: None,
+                        name: sc.name.clone(),
+                        extension: String::new(),
+                        parent_folder: format!("{} (Website Shortcut)", sc.url),
+                        full_path: sc.url.clone(),
+                        modified_date: 0,
+                        size: 0,
+                        file_type: crate::models::FileType::Shortcut,
+                    },
+                    score: 1.0,
+                    match_type: "WebShortcut".to_string(),
+                    icon_base64: None,
+                });
+            } else if sc.alias.to_lowercase().starts_with(&lower)
+                || (lower.len() >= 2 && sc.name.to_lowercase().starts_with(&lower))
+            {
+                prefix_shortcuts.push(SearchResult {
+                    metadata: crate::models::FileMetadata {
+                        id: None,
+                        name: sc.name.clone(),
+                        extension: String::new(),
+                        parent_folder: format!("{} (Website Shortcut)", sc.url),
+                        full_path: sc.url.clone(),
+                        modified_date: 0,
+                        size: 0,
+                        file_type: crate::models::FileType::Shortcut,
+                    },
+                    score: 0.85,
+                    match_type: "WebShortcut".to_string(),
+                    icon_base64: None,
+                });
             }
         }
 
@@ -579,8 +525,8 @@ impl UIBridge {
 
         let mut results = merged;
 
-        // 4. Hard Limit at 15 results
-        let max_res = self.get_config().max_results.clamp(5, 30);
+        // 4. Hard Limit based on config
+        let max_res = cfg.max_results.clamp(5, 30);
         results.truncate(max_res);
 
         // 5. Populate Base64 icon strings for file/app results (cached)
@@ -612,9 +558,11 @@ impl UIBridge {
         (results, search_time_ms, rank_time_ms)
     }
 
-    /// Logs result selection to learning engine cache and storage.
+    /// Logs result selection to learning engine cache and storage, invalidating cached rankings.
     pub fn select_result(&self, query: &str, path: &str) -> Result<(), String> {
-        self.learning.record_selection(query, path)
+        let res = self.learning.record_selection(query, path);
+        self.cache.clear();
+        res
     }
 
     /// Returns the number of files currently indexed in memory.
@@ -636,14 +584,58 @@ impl UIBridge {
     pub fn reindex_blocking(&self, paths: &[String]) -> Result<usize, String> {
         self.is_indexing.store(true, std::sync::atomic::Ordering::SeqCst);
         let indexer = Indexer::new(self._storage.clone(), self.get_config());
-        let res = indexer.index_paths(paths).map_err(|e| e.to_string());
+        let res = indexer.index_paths_with_uwp_refresh(paths);
+        if res.is_ok() {
+            if let Ok(new_files) = self._storage.load_all_files() {
+                self.index.rebuild(new_files);
+            }
+            self.cache.clear();
+        }
         self.is_indexing.store(false, std::sync::atomic::Ordering::SeqCst);
-        let count = res?;
-        if let Ok(new_files) = self._storage.load_all_files() {
-            self.index.rebuild(new_files);
+        res
+    }
+
+    /// Incrementally updates SQLite and RAM index after files or folders are moved.
+    pub fn update_moved_paths(&self, moved: &[(std::path::PathBuf, std::path::PathBuf)]) {
+        if moved.is_empty() {
+            return;
+        }
+        let mut old_prefixes = Vec::with_capacity(moved.len());
+        let mut added = Vec::new();
+        let mut moved_dirs = Vec::new();
+        let cfg = self.get_config();
+
+        for (src, dst) in moved {
+            let src_str = src.to_string_lossy().to_string();
+            let _ = self._storage.delete_folder_recursive(&src_str);
+            old_prefixes.push(src_str);
+
+            if dst.is_dir() {
+                moved_dirs.push(dst.to_string_lossy().to_string());
+            } else if !crate::utilities::should_exclude_path(dst, &cfg) {
+                if let Some(meta) = build_file_metadata(dst) {
+                    added.push(meta);
+                }
+            }
+        }
+
+        if !added.is_empty() {
+            let _ = self._storage.save_files(&added);
+        }
+
+        if !moved_dirs.is_empty() {
+            let indexer = Indexer::new(self._storage.clone(), cfg);
+            let _ = indexer.index_paths(&moved_dirs);
+            if let Ok(new_files) = self._storage.load_all_files() {
+                self.index.rebuild(new_files);
+            }
+        } else {
+            self.index.remove_prefix_batch(&old_prefixes);
+            if !added.is_empty() {
+                self.index.add_or_update_batch(added);
+            }
         }
         self.cache.clear();
-        Ok(count)
     }
 
     /// Returns true if background crawling or manual reindexing is active.
@@ -669,7 +661,7 @@ impl UIBridge {
         }
     }
 
-    /// Updates the in-memory AppConfig reference.
+    /// Updates the in-memory AppConfig reference and clears cached search results.
     pub fn update_config(&self, config: crate::config::AppConfig) {
         match self.config.write() {
             Ok(mut guard) => *guard = config,
@@ -678,6 +670,7 @@ impl UIBridge {
                 *poisoned.into_inner() = config;
             }
         }
+        self.cache.clear();
     }
 
     /// Immediately purges an excluded path from RAM index and deletes from SQLite without full rebuild.
@@ -729,6 +722,7 @@ impl UIBridge {
         // 2. Trigger background reindexing for this path to restore files
         let storage = self._storage.clone();
         let index = Arc::clone(&self.index);
+        let cache = Arc::clone(&self.cache);
         let path_to_scan = path.to_string();
         let config = self.get_config();
 
@@ -739,6 +733,7 @@ impl UIBridge {
                     info!("Restored {} items after removing exclusion.", count);
                     if let Ok(new_files) = storage.load_all_files() {
                         index.rebuild(new_files);
+                        cache.clear();
                     }
                 }
             });

@@ -105,14 +105,38 @@ impl RankingSignal for SystemAppSignal {
     }
 }
 
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ba, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+fn compute_history_boost(count: i64, last_time: i64, now: i64) -> f64 {
+    let f = ((count as f64).min(10.0) + 1.0).ln() / (11.0f64).ln();
+    let diff = (now - last_time).max(0) as f64;
+    let r = 1.0 / (1.0 + diff / 86400.0);
+    (0.3 * f) + (0.2 * r)
+}
+
 pub struct RankingEngine {
     signals: Vec<Box<dyn RankingSignal>>,
+    learning: Option<Arc<LearningEngine>>,
 }
 
 impl RankingEngine {
     /// Creates a RankingEngine with a customized set of signals.
     pub fn new(signals: Vec<Box<dyn RankingSignal>>) -> Self {
-        Self { signals }
+        Self {
+            signals,
+            learning: None,
+        }
     }
 
     /// Default configuration combining match type, category, history, short path, name length, and system app.
@@ -121,20 +145,34 @@ impl RankingEngine {
             signals: vec![
                 Box::new(BaseMatchSignal),
                 Box::new(CategorySignal),
-                Box::new(HistorySignal::new(learning)),
                 Box::new(ShortPathSignal),
                 Box::new(NameLengthSignal),
                 Box::new(SystemAppSignal),
             ],
+            learning: Some(learning),
         }
     }
 
     /// Ranks results in-place based on all registered signals.
     pub fn rank(&self, results: &mut [SearchResult], query: &SearchQuery) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let history_snapshot = self
+            .learning
+            .as_ref()
+            .map(|l| l.snapshot_for_query(&query.raw));
+
         for result in results.iter_mut() {
             let mut final_score = 0.0;
             for signal in &self.signals {
                 final_score += signal.score(result, query);
+            }
+            if let Some(ref hist) = history_snapshot {
+                if let Some(&(count, last_time)) = hist.get(&result.metadata.full_path) {
+                    final_score += compute_history_boost(count, last_time, now);
+                }
             }
             result.score = final_score;
         }
@@ -144,7 +182,7 @@ impl RankingEngine {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.metadata.name.to_lowercase().cmp(&b.metadata.name.to_lowercase()))
+                .then_with(|| cmp_ignore_case(&a.metadata.name, &b.metadata.name))
                 .then_with(|| a.metadata.full_path.len().cmp(&b.metadata.full_path.len()))
                 .then_with(|| a.metadata.full_path.cmp(&b.metadata.full_path))
         });
