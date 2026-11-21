@@ -156,10 +156,15 @@ impl Storage {
     /// Recursively deletes files starting with a folder path (for folder deletes).
     pub fn delete_folder_recursive(&self, folder_path: &str) -> Result<()> {
         let conn = self.get_conn();
-        let folder_prefix = format!("{}\\", folder_path.trim_end_matches('\\'));
+        let trimmed = folder_path.trim_end_matches('\\');
+        let escaped = trimmed
+            .replace('!', "!!")
+            .replace('%', "!%")
+            .replace('_', "!_");
+        let pattern = format!("{}\\%", escaped);
         conn.execute(
-            "DELETE FROM files WHERE full_path = ?1 OR full_path LIKE ?2",
-            params![folder_path, format!("{}%", folder_prefix)],
+            "DELETE FROM files WHERE full_path = ?1 OR full_path = ?2 OR full_path LIKE ?3 ESCAPE '!'",
+            params![folder_path, trimmed, pattern],
         )?;
         Ok(())
     }

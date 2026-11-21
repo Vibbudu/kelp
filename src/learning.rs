@@ -35,10 +35,19 @@ impl LearningEngine {
             }
         };
         for (query, path, count, timestamp) in data {
-            cache
-                .entry(query.to_lowercase())
+            let key = query.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let entry = cache
+                .entry(key)
                 .or_default()
-                .insert(path, (count, timestamp));
+                .entry(path)
+                .or_insert((0, 0));
+            entry.0 += count;
+            if timestamp > entry.1 {
+                entry.1 = timestamp;
+            }
         }
         Ok(())
     }
@@ -75,16 +84,57 @@ impl LearningEngine {
             entry.1 = now;
         }
 
-        // 2. Persist to SQLite on a background thread pool to prevent blocking the caller thread
+        // 2. Persist normalized query to SQLite on a background thread pool
         let storage = self.storage.clone();
-        let query_str = query.to_string();
+        let query_norm = query_lower;
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = storage.record_selection(&query_str, &path_str, now) {
+            if let Err(e) = storage.record_selection(&query_norm, &path_str, now) {
                 error!("Failed to persist query selection: {:?}", e);
             }
         });
 
         Ok(())
+    }
+
+    /// Collects all matching history stats for a query under a single read lock,
+    /// avoiding repeated lock acquisition and prefix scans during result ranking.
+    pub fn snapshot_for_query(&self, query: &str) -> HashMap<String, (i64, i64)> {
+        let query_lower = query.trim().to_lowercase();
+        if query_lower.is_empty() {
+            return HashMap::new();
+        }
+        let cache = match self.cache.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                warn!("LearningEngine read lock poisoned on snapshot_for_query(), recovering");
+                poisoned.into_inner()
+            }
+        };
+
+        let mut merged: HashMap<String, (i64, i64)> = HashMap::new();
+
+        // Prefix matches first, then exact match overrides if present
+        for (hist_query, paths) in cache.iter() {
+            if hist_query != &query_lower && hist_query.starts_with(&query_lower) {
+                for (path, &(count, ts)) in paths {
+                    let entry = merged.entry(path.clone()).or_insert((0, 0));
+                    if count > entry.0 {
+                        entry.0 = count;
+                    }
+                    if ts > entry.1 {
+                        entry.1 = ts;
+                    }
+                }
+            }
+        }
+
+        if let Some(exact_paths) = cache.get(&query_lower) {
+            for (path, &stats) in exact_paths {
+                merged.insert(path.clone(), stats);
+            }
+        }
+
+        merged
     }
 
     /// Looks up the selection statistics for a given query and file path.

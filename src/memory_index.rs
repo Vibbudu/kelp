@@ -1,9 +1,23 @@
 use crate::models::{FileMetadata, SearchResult};
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use tracing::warn;
 
+fn path_matches_prefix(full_path: &str, prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches(|c| c == '\\' || c == '/');
+    if trimmed.is_empty() || full_path.len() < trimmed.len() {
+        return false;
+    }
+    if !full_path.as_bytes()[..trimmed.len()].eq_ignore_ascii_case(trimmed.as_bytes()) {
+        return false;
+    }
+    full_path.len() == trimmed.len()
+        || matches!(full_path.as_bytes().get(trimmed.len()), Some(b'\\') | Some(b'/'))
+}
+
 struct MemoryIndexInner {
     files: Vec<FileMetadata>,
+    path_index: HashMap<String, usize>,
     lowercase_names: Vec<String>,
     // Indices into `files` sorted by lowercase file name
     sorted_by_name: Vec<usize>,
@@ -13,6 +27,7 @@ impl MemoryIndexInner {
     fn new(files: Vec<FileMetadata>) -> Self {
         let mut inner = Self {
             files,
+            path_index: HashMap::new(),
             lowercase_names: Vec::new(),
             sorted_by_name: Vec::new(),
         };
@@ -20,15 +35,18 @@ impl MemoryIndexInner {
         inner
     }
 
-    /// Rebuilds the pre-lowercased names and sorted index list.
+    /// Rebuilds lookup maps, pre-lowercased names, and sorted index list.
     fn rebuild_index(&mut self) {
+        self.path_index.clear();
+        self.path_index.reserve(self.files.len());
+        for (idx, file) in self.files.iter().enumerate() {
+            self.path_index.insert(file.full_path.to_lowercase(), idx);
+        }
         self.lowercase_names = self.files.iter().map(|f| f.name.to_lowercase()).collect();
         let mut indices: Vec<usize> = (0..self.files.len()).collect();
         let l_names = &self.lowercase_names;
         // Sort indices based on pre-lowercased names with zero allocations during comparison
-        indices.sort_unstable_by(|&a, &b| {
-            l_names[a].cmp(&l_names[b])
-        });
+        indices.sort_unstable_by(|&a, &b| l_names[a].cmp(&l_names[b]));
         self.sorted_by_name = indices;
     }
 }
@@ -66,10 +84,13 @@ impl MemoryIndex {
                 poisoned.into_inner()
             }
         };
-        if let Some(pos) = inner.files.iter().position(|f| f.full_path == file.full_path) {
+        let key = file.full_path.to_lowercase();
+        if let Some(&pos) = inner.path_index.get(&key) {
             inner.files[pos] = file;
         } else {
+            let pos = inner.files.len();
             inner.files.push(file);
+            inner.path_index.insert(key, pos);
         }
         inner.rebuild_index();
     }
@@ -87,10 +108,13 @@ impl MemoryIndex {
             }
         };
         for file in files {
-            if let Some(pos) = inner.files.iter().position(|f| f.full_path == file.full_path) {
+            let key = file.full_path.to_lowercase();
+            if let Some(&pos) = inner.path_index.get(&key) {
                 inner.files[pos] = file;
             } else {
+                let pos = inner.files.len();
                 inner.files.push(file);
+                inner.path_index.insert(key, pos);
             }
         }
         inner.rebuild_index();
@@ -106,7 +130,7 @@ impl MemoryIndex {
             }
         };
         let original_len = inner.files.len();
-        inner.files.retain(|f| f.full_path != path);
+        inner.files.retain(|f| !f.full_path.eq_ignore_ascii_case(path));
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }
@@ -124,8 +148,9 @@ impl MemoryIndex {
                 poisoned.into_inner()
             }
         };
+        let remove_set: HashSet<String> = paths.iter().map(|p| p.to_lowercase()).collect();
         let original_len = inner.files.len();
-        inner.files.retain(|f| !paths.iter().any(|p| f.full_path == *p));
+        inner.files.retain(|f| !remove_set.contains(&f.full_path.to_lowercase()));
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }
@@ -141,7 +166,7 @@ impl MemoryIndex {
             }
         };
         let original_len = inner.files.len();
-        inner.files.retain(|f| !f.full_path.starts_with(prefix));
+        inner.files.retain(|f| !path_matches_prefix(&f.full_path, prefix));
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }
@@ -160,7 +185,7 @@ impl MemoryIndex {
             }
         };
         let original_len = inner.files.len();
-        inner.files.retain(|f| !prefixes.iter().any(|prefix| f.full_path.starts_with(prefix)));
+        inner.files.retain(|f| !prefixes.iter().any(|prefix| path_matches_prefix(&f.full_path, prefix)));
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }
@@ -204,8 +229,8 @@ impl MemoryIndex {
         let mut matched_files = Vec::new();
         for file in &inner.files {
             if let Some(res) = crate::search::match_file(file, query) {
+                matched_files.push(res.metadata.clone());
                 results.push(res);
-                matched_files.push(file.clone());
             }
         }
         (results, matched_files)
@@ -315,5 +340,23 @@ mod tests {
         let remaining = index.get_all();
         assert!(remaining.iter().any(|f| f.name == "File2"));
         assert!(remaining.iter().any(|f| f.name == "File4"));
+    }
+
+    #[test]
+    fn test_memory_index_prefix_boundary() {
+        let mut work_file = mock_file("notes.txt");
+        work_file.full_path = "C:\\Users\\me\\Work\\notes.txt".to_string();
+        let mut work2_file = mock_file("notes2.txt");
+        work2_file.full_path = "C:\\Users\\me\\Work2\\notes2.txt".to_string();
+        let mut workbook = mock_file("Workbook.xlsx");
+        workbook.full_path = "C:\\Users\\me\\Workbook.xlsx".to_string();
+
+        let index = MemoryIndex::new(vec![work_file, work2_file, workbook]);
+        index.remove_prefix("C:\\Users\\me\\Work");
+
+        let remaining = index.get_all();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|f| f.name == "notes2.txt"));
+        assert!(remaining.iter().any(|f| f.name == "Workbook.xlsx"));
     }
 }
