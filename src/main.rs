@@ -96,7 +96,7 @@ enum UserEvent {
     SelectRequest { query: String, path: String },
     SearchWeb { query: String },
     BrowseFolderRequest { path: String },
-    BrowseFolderCompleted { results_json: String },
+    BrowseFolderCompleted { browse_id: u64, results_json: String },
     RunAsAdminRequest { path: String },
     OpenFileLocationRequest { path: String },
     CopyToClipboardRequest { text: String },
@@ -110,7 +110,7 @@ enum UserEvent {
     AddExclusionRequest { path: String },
     RemoveExclusionRequest { path: String },
     ReindexRequest,
-    ReindexCompleted { count: usize },
+    ReindexCompleted { result: Result<usize, String> },
     ClearCacheRequest,
     ClearCacheCompleted,
     GetPreviewRequest { path: String },
@@ -268,8 +268,16 @@ async fn main() {
         }
     }
 
-    // 5. Default Windows paths to crawl
-    let watch_paths = engine::indexer::Indexer::default_windows_paths();
+    // 5. Merge configured search paths with default Windows paths so custom folders are watched on startup
+    let cfg_path_init = engine::utilities::get_app_data_dir().join("config.json");
+    let initial_cfg = engine::config::AppConfig::load_or_create(&cfg_path_init);
+    let mut watch_paths = engine::indexer::Indexer::default_windows_paths();
+    for custom_path in &initial_cfg.search_paths {
+        let expanded = engine::utilities::expand_env_vars(custom_path);
+        if !expanded.is_empty() && !watch_paths.iter().any(|p| p.eq_ignore_ascii_case(&expanded)) {
+            watch_paths.push(expanded);
+        }
+    }
 
     // 6. Initialize search engine bridge
     info!("[Startup] Phase 6: Initializing search engine bridge...");
@@ -294,8 +302,12 @@ async fn main() {
     let hotkey_manager = match GlobalHotKeyManager::new() {
         Ok(mgr) => mgr,
         Err(e) => {
-            error!("Failed to create global hotkey manager: {:?}", e);
-            panic!("Cannot create hotkey manager");
+            error!("FATAL: Failed to create global hotkey manager: {:?}", e);
+            eprintln!("Kelp failed to initialize hotkey manager: {:?}", e);
+            let crash_path = engine::utilities::get_app_data_dir().join("logs").join("startup_crash.log");
+            let _ = std::fs::create_dir_all(crash_path.parent().unwrap_or(std::path::Path::new(".")));
+            let _ = std::fs::write(&crash_path, format!("Hotkey manager init failed: {:?}\n", e));
+            return;
         }
     };
     let mut current_config = engine.get_config();
@@ -309,7 +321,7 @@ async fn main() {
     }
     let mut current_hotkey_id = current_hotkey.id();
 
-    // Run Startup Self-Validation and Search-Validation
+    // Run Startup Self-Validation
     run_self_validation(&engine, hotkey_registered);
 
     // Spawn background hotkey polling thread to ensure sleep-proof global wakeups
@@ -336,7 +348,7 @@ async fn main() {
         .with_transparent(true)
         .with_resizable(false)
         .with_visible(is_first_run) // Show immediately for onboarding; keep hidden if background daemon
-        .with_always_on_top(true)
+        .with_always_on_top(current_config.always_on_top)
         .with_inner_size(LogicalSize::new(800.0, initial_height));
 
     #[cfg(target_os = "windows")]
@@ -477,6 +489,8 @@ async fn main() {
     let _tray_keep_alive = tray_icon;
     let hotkey_mgr = hotkey_manager;
     let latest_query_id = Arc::new(AtomicU64::new(0));
+    let latest_browse_id = Arc::new(AtomicU64::new(0));
+    let mut folder_picker_open = false;
     event_loop.run(move |event, _, control_flow| {
         let _ = (&_tray_keep_alive, &_web_context_keep_alive); // Force moving into closure to keep tray and context registered forever
         *control_flow = ControlFlow::Wait;
@@ -498,8 +512,7 @@ async fn main() {
                 info!("[Window] Focus changed: focused={}", focused);
                 if focused {
                     let _ = webview.evaluate_script("cancelHide()");
-                } else {
-                    // Premium Auto-Hide on blur
+                } else if current_config.auto_hide_on_blur && !folder_picker_open {
                     let _ = webview.evaluate_script("hideLauncher()");
                 }
             }
@@ -560,14 +573,12 @@ async fn main() {
                         }
                     }
                     UserEvent::SearchRequest { query, query_id } => {
-                        // Update the latest query ID atomically — any in-flight search with
-                        // a lower ID will be dropped when its result arrives.
                         latest_query_id.store(query_id, Ordering::SeqCst);
                         let proxy = event_loop_proxy.clone();
                         let engine_c = engine.clone();
                         let latest_qid = Arc::clone(&latest_query_id);
+                        let debug_enabled = cfg!(debug_assertions) || current_config.debug_logging;
                         tokio::task::spawn_blocking(move || {
-                            // Early exit: if a newer query has already been issued, skip this work
                             if latest_qid.load(Ordering::SeqCst) != query_id {
                                 return;
                             }
@@ -581,7 +592,7 @@ async fn main() {
                             let (results, search_time_ms, rank_time_ms) = engine_c.search_with_metrics(&query);
                             let results_json = serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string());
 
-                            let debug_json = if cfg!(debug_assertions) {
+                            let debug_json = if debug_enabled {
                                 let mem_bytes = engine::utilities::get_memory_usage();
                                 let mem_mb = mem_bytes as f64 / (1024.0 * 1024.0);
                                 let info = serde_json::json!({
@@ -677,16 +688,13 @@ async fn main() {
                         });
                     }
                     UserEvent::BrowseFolderRequest { path } => {
+                        let browse_id = latest_browse_id.fetch_add(1, Ordering::SeqCst) + 1;
+                        let latest_bid = Arc::clone(&latest_browse_id);
                         let proxy = event_loop_proxy.clone();
                         tokio::task::spawn_blocking(move || {
-                            let mut entries: Vec<serde_json::Value> = Vec::new();
                             let dir = match std::fs::read_dir(&path) {
                                 Ok(d) => d,
                                 Err(e) => {
-                                    // Permission denied or other access error:
-                                    // Fall back to opening the folder in Windows Explorer instead
-                                    // of showing empty results. This handles protected user folders
-                                    // like Music, Pictures, Videos, and OneDrive-redirected paths.
                                     warn!("Cannot enumerate directory '{}': {}. Opening in Explorer as fallback.", path, e);
                                     let path_w = windows::core::HSTRING::from(path.as_str());
                                     unsafe {
@@ -700,16 +708,20 @@ async fn main() {
                                         );
                                     }
                                     let _ = proxy.send_event(UserEvent::BrowseFolderCompleted {
+                                        browse_id,
                                         results_json: "[]".to_string(),
                                     });
                                     return;
                                 }
                             };
 
-                            let mut dirs_list = Vec::new();
-                            let mut files_list = Vec::new();
+                            let mut dirs_list: Vec<(String, engine::models::FileMetadata)> = Vec::new();
+                            let mut files_list: Vec<(String, engine::models::FileMetadata)> = Vec::new();
 
                             for entry in dir {
+                                if latest_bid.load(Ordering::SeqCst) != browse_id {
+                                    return;
+                                }
                                 let entry = match entry {
                                     Ok(e) => e,
                                     Err(_) => continue,
@@ -766,7 +778,7 @@ async fn main() {
                                 let file_meta = engine::models::FileMetadata {
                                     id: None,
                                     name: name.clone(),
-                                    extension: extension.clone(),
+                                    extension,
                                     parent_folder,
                                     full_path: full_path_str,
                                     modified_date,
@@ -774,45 +786,38 @@ async fn main() {
                                     file_type,
                                 };
 
-                                let icon = engine::utilities::get_icon_cached(&file_meta);
+                                if is_dir {
+                                    dirs_list.push((name.to_lowercase(), file_meta));
+                                } else {
+                                    files_list.push((name.to_lowercase(), file_meta));
+                                }
+                            }
 
-                                let value = serde_json::json!({
+                            // Sort first and only extract icons for the visible top 50 items
+                            dirs_list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                            files_list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+                            let mut entries: Vec<serde_json::Value> = Vec::with_capacity(50);
+                            for (_, file_meta) in dirs_list.into_iter().chain(files_list.into_iter()).take(50) {
+                                if latest_bid.load(Ordering::SeqCst) != browse_id {
+                                    return;
+                                }
+                                let icon = engine::utilities::get_icon_cached(&file_meta);
+                                entries.push(serde_json::json!({
                                     "metadata": file_meta,
                                     "icon_base64": icon,
-                                });
-
-                                if is_dir {
-                                    dirs_list.push((name.to_lowercase(), value));
-                                } else {
-                                    files_list.push((name.to_lowercase(), value));
-                                }
-                            }
-
-                            // Sort: directories first (alphabetically), then files (alphabetically)
-                            dirs_list.sort_by(|a, b| a.0.cmp(&b.0));
-                            files_list.sort_by(|a, b| a.0.cmp(&b.0));
-
-                            for (_, v) in dirs_list {
-                                entries.push(v);
-                                if entries.len() >= 50 {
-                                    break;
-                                }
-                            }
-                            if entries.len() < 50 {
-                                for (_, v) in files_list {
-                                    entries.push(v);
-                                    if entries.len() >= 50 {
-                                        break;
-                                    }
-                                }
+                                }));
                             }
 
                             let results_json = serde_json::to_string(&entries)
                                 .unwrap_or_else(|_| "[]".to_string());
-                            let _ = proxy.send_event(UserEvent::BrowseFolderCompleted { results_json });
+                            let _ = proxy.send_event(UserEvent::BrowseFolderCompleted { browse_id, results_json });
                         });
                     }
-                    UserEvent::BrowseFolderCompleted { results_json } => {
+                    UserEvent::BrowseFolderCompleted { browse_id, results_json } => {
+                        if browse_id < latest_browse_id.load(Ordering::SeqCst) {
+                            return;
+                        }
                         let script = format!("setFolderContents({})", results_json);
                         if let Err(e) = webview.evaluate_script(&script) {
                             error!("Failed to push folder contents to webview: {:?}", e);
@@ -874,13 +879,15 @@ async fn main() {
                     UserEvent::SystemCommandRequest { command } => {
                         info!("[System] Executing system command: '{}'", command);
                         tokio::task::spawn_blocking(move || {
+                            let mut cmd = std::process::Command::new("cmd");
+                            cmd.args(["/C", &command]);
                             #[cfg(target_os = "windows")]
-                            use std::os::windows::process::CommandExt;
-                            const CREATE_NO_WINDOW: u32 = 0x08000000;
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", &command])
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .spawn();
+                            {
+                                use std::os::windows::process::CommandExt;
+                                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                                cmd.creation_flags(CREATE_NO_WINDOW);
+                            }
+                            let _ = cmd.spawn();
                         });
                     }
                     UserEvent::ResizeRequest { height } => {
@@ -894,6 +901,7 @@ async fn main() {
                     UserEvent::TrayIcon(tray_event) => {
                         if let tray_icon::TrayIconEvent::Click {
                             button: tray_icon::MouseButton::Left,
+                            button_state: tray_icon::MouseButtonState::Up,
                             ..
                         } = tray_event
                         {
@@ -906,8 +914,12 @@ async fn main() {
                                     force_set_foreground_window(&window);
                                 }
                                 let _ = webview.evaluate_script("showLauncher()");
+                                let proxy_media = event_loop_proxy.clone();
                                 tokio::task::spawn_blocking(move || {
                                     engine::clipboard::sync_system_clipboard();
+                                    let state = engine::media_control::get_current_media_state().unwrap_or_default();
+                                    let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
+                                    let _ = proxy_media.send_event(UserEvent::MediaStateReady { state_json: json });
                                 });
                             }
                         }
@@ -919,8 +931,12 @@ async fn main() {
                                 force_set_foreground_window(&window);
                             }
                             let _ = webview.evaluate_script("showLauncher()");
+                            let proxy_media = event_loop_proxy.clone();
                             tokio::task::spawn_blocking(move || {
                                 engine::clipboard::sync_system_clipboard();
+                                let state = engine::media_control::get_current_media_state().unwrap_or_default();
+                                let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
+                                let _ = proxy_media.send_event(UserEvent::MediaStateReady { state_json: json });
                             });
                         } else if menu_event.id == settings_item_id {
                             unsafe {
@@ -949,33 +965,49 @@ async fn main() {
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::SaveSettingsRequest { config } => {
-                        let new_cfg = *config;
+                        let mut new_cfg = *config;
                         info!("[Settings] Updating configuration: {:?}", new_cfg);
+                        let mut hotkey_ok = true;
                         // 1. Check if hotkey changed
                         if new_cfg.hotkey != current_config.hotkey {
                             if let Some(new_hk) = parse_hotkey_str(&new_cfg.hotkey) {
                                 let _ = hotkey_mgr.unregister(current_hotkey);
                                 if let Err(e) = hotkey_mgr.register(new_hk) {
-                                    warn!("Failed to register new hotkey {:?}: {:?}", new_hk, e);
+                                    warn!("Failed to register new hotkey {:?}: {:?}; restoring previous hotkey", new_hk, e);
+                                    let _ = hotkey_mgr.register(current_hotkey);
+                                    new_cfg.hotkey = current_config.hotkey.clone();
+                                    hotkey_ok = false;
                                 } else {
                                     info!("Successfully re-bound global hotkey to: {}", new_cfg.hotkey);
                                     current_hotkey = new_hk;
                                     current_hotkey_id = new_hk.id();
                                 }
+                            } else {
+                                warn!("Rejected invalid hotkey '{}'; keeping '{}'", new_cfg.hotkey, current_config.hotkey);
+                                new_cfg.hotkey = current_config.hotkey.clone();
+                                hotkey_ok = false;
                             }
                         }
-                        // 2. Check if autostart changed
+                        // 2. Check if autostart or always_on_top changed
                         if new_cfg.launch_at_startup != current_config.launch_at_startup {
                             let _ = set_autostart_registry(new_cfg.launch_at_startup);
+                        }
+                        if new_cfg.always_on_top != current_config.always_on_top {
+                            window.set_always_on_top(new_cfg.always_on_top);
                         }
                         // 3. Save to disk
                         let cfg_path = engine::utilities::get_app_data_dir().join("config.json");
                         let _ = new_cfg.save(&cfg_path);
                         engine.update_config(new_cfg.clone());
                         current_config = new_cfg;
-                        let _ = webview.evaluate_script("if (window.onSettingsSaved) { window.onSettingsSaved(true); }");
+                        let script = format!(
+                            "if (window.onSettingsSaved) {{ window.onSettingsSaved({}); }}",
+                            if hotkey_ok { "true" } else { "false" }
+                        );
+                        let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::PickFolderRequest { context } => {
+                        folder_picker_open = true;
                         let proxy = event_loop_proxy.clone();
                         tokio::task::spawn_blocking(move || {
                             let picked = pick_folder_dialog();
@@ -983,6 +1015,10 @@ async fn main() {
                         });
                     }
                     UserEvent::FolderPicked { path, context } => {
+                        folder_picker_open = false;
+                        unsafe {
+                            force_set_foreground_window(&window);
+                        }
                         let path_json = serde_json::to_string(&path).unwrap_or_else(|_| "null".to_string());
                         let ctx_json = serde_json::to_string(&context).unwrap_or_else(|_| "\"\"".to_string());
                         let script = format!("if (window.onFolderPicked) {{ window.onFolderPicked({}, {}); }}", path_json, ctx_json);
@@ -1007,14 +1043,23 @@ async fn main() {
                         let engine_c = engine.clone();
                         let paths = current_config.search_paths.clone();
                         tokio::task::spawn_blocking(move || {
-                            let count = engine_c.reindex_blocking(&paths).unwrap_or(0);
-                            let _ = proxy.send_event(UserEvent::ReindexCompleted { count });
+                            let result = engine_c.reindex_blocking(&paths);
+                            let _ = proxy.send_event(UserEvent::ReindexCompleted { result });
                         });
                     }
-                    UserEvent::ReindexCompleted { count } => {
-                        let script = format!("if (window.onReindexComplete) {{ window.onReindexComplete({}); }}", count);
-                        let _ = webview.evaluate_script(&script);
-                    }
+                    UserEvent::ReindexCompleted { result } => match result {
+                        Ok(count) => {
+                            let script = format!("if (window.onReindexComplete) {{ window.onReindexComplete({}); }}", count);
+                            let _ = webview.evaluate_script(&script);
+                        }
+                        Err(e) => {
+                            error!("Manual reindex failed: {}", e);
+                            let msg = serde_json::to_string(&format!("Reindex failed: {}", e))
+                                .unwrap_or_else(|_| "\"Reindex failed\"".to_string());
+                            let script = format!("if (window.onReindexComplete) {{ window.onReindexComplete(0); }} if (window.showToast) {{ window.showToast({}, false); }}", msg);
+                            let _ = webview.evaluate_script(&script);
+                        }
+                    },
                     UserEvent::ClearCacheRequest => {
                         let proxy = event_loop_proxy.clone();
                         let engine_c = engine.clone();
@@ -1052,8 +1097,7 @@ async fn main() {
                             } else {
                                 None
                             };
-                            let paths = engine_c.get_config().search_paths;
-                            let _ = engine_c.reindex_blocking(&paths);
+                            engine_c.update_moved_paths(&summary.moved_pairs);
                             let _ = proxy.send_event(UserEvent::MoveCompleted { moved_count, error_msg });
                         });
                     }
@@ -1182,16 +1226,17 @@ fn launch_file(path: &str) {
     }
 }
 
-/// Encodes query spaces and triggers search in the configured default browser engine
+/// Encodes query parameters and triggers search in the configured default browser engine
 fn launch_url_with_engine(query: &str, engine_name: &str) {
-    if query.trim().is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return;
     }
-    if query.starts_with("http://") || query.starts_with("https://") {
-        launch_file(query);
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        launch_file(trimmed);
         return;
     }
-    let encoded = query.replace(' ', "+");
+    let encoded = engine::quick_tools::url_encode(trimmed);
     let url = match engine_name.to_lowercase().as_str() {
         "duckduckgo" | "ddg" => format!("https://duckduckgo.com/?q={}", encoded),
         "bing" => format!("https://www.bing.com/search?q={}", encoded),
@@ -1202,74 +1247,21 @@ fn launch_url_with_engine(query: &str, engine_name: &str) {
     launch_file(&url);
 }
 
-/// Run startup self-validation diagnostics and search engine checks
+/// Run lightweight startup self-validation diagnostics
 fn run_self_validation(engine: &UIBridge, hotkey_registered: bool) {
-    info!("==================== STARTUP SELF-VALIDATION ====================");
-    
-    // 1. Check if database exists
     let db_path = engine::utilities::get_app_data_dir().join("kelp.db");
-    if db_path.exists() {
-        info!("✓ [Self-Validation] SQLite Database exists: {:?}", db_path);
-    } else {
-        warn!("✗ [Self-Validation] SQLite Database file not found at {:?}", db_path);
-    }
-
-    // 2. Check if index is loaded
     let file_count = engine.total_files();
-    if file_count > 0 {
-        info!("✓ [Self-Validation] Memory Index loaded successfully: {} files in RAM.", file_count);
-    } else {
-        warn!("✗ [Self-Validation] Memory Index is empty.");
+    info!(
+        "[Startup] Ready: db_exists={}, indexed_files={}, hotkey_ok={}, watcher_ok={}, learning_ok={}",
+        db_path.exists(),
+        file_count,
+        hotkey_registered,
+        engine.is_watcher_running(),
+        engine.is_learning_ready(),
+    );
+    if !hotkey_registered {
+        error!("[Startup] Global hotkey registration failed; shortcut may be in use by another app.");
     }
-
-    // 3. Check if hotkey is registered
-    if hotkey_registered {
-        info!("✓ [Self-Validation] Global Alt+Space hotkey registered successfully.");
-    } else {
-        error!("✗ [Self-Validation] Global Alt+Space hotkey registration failed! Hotkey may be in use by another app.");
-    }
-
-    // 4. Check if Watcher is active
-    if engine.is_watcher_running() {
-        info!("✓ [Self-Validation] FileWatcher is running in the background.");
-    } else {
-        warn!("✗ [Self-Validation] FileWatcher is not running.");
-    }
-
-    // 5. Check if Learning Engine is ready
-    if engine.is_learning_ready() {
-        info!("✓ [Self-Validation] Learning Database cache loaded successfully.");
-    } else {
-        warn!("✗ [Self-Validation] Learning Database cache is not initialized.");
-    }
-    
-    // 6. Search Validation Checks
-    info!("Running search validation checks...");
-    
-    let (res_resume, _) = engine.search("resume");
-    if res_resume.iter().any(|r| r.metadata.name.to_lowercase().contains("resume")) {
-        info!("✓ [Search-Validation] Searching 'resume' successfully returns Resume matches.");
-    } else {
-        warn!("✗ [Search-Validation] Searching 'resume' did not return any Resume matches.");
-    }
-
-    let extensions_to_test = ["pdf", "png", "rs", "exe", "lnk"];
-    for ext in &extensions_to_test {
-        let (res_ext, _) = engine.search(&format!(".{}", ext));
-        if res_ext.iter().any(|r| r.metadata.extension.to_lowercase() == *ext) {
-            info!("✓ [Search-Validation] Searching '.{}' successfully returns {} files.", ext, ext.to_uppercase());
-        } else {
-            warn!("✗ [Search-Validation] Searching '.{}' returned no results.", ext);
-        }
-    }
-
-    let (res_aadhar, _) = engine.search("aadhar");
-    info!("[Search-Validation] Query 'aadhar' returned {} results:", res_aadhar.len());
-    for r in &res_aadhar {
-        info!("  - name='{}', score={}, match_type={}", r.metadata.name, r.score, r.match_type);
-    }
-
-    info!("=================================================================");
 }
 
 /// Parses a human-readable hotkey string (e.g. "Alt+Space", "Ctrl+Space", "Win+K") into a HotKey
@@ -1376,8 +1368,11 @@ fn parse_hotkey_str(s: &str) -> Option<HotKey> {
 #[cfg(target_os = "windows")]
 fn pick_folder_dialog() -> Option<String> {
     use windows::Win32::UI::Shell::{IFileOpenDialog, FileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, CoInitializeEx, COINIT_APARTMENTTHREADED};
-    
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog = match CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
@@ -1388,7 +1383,9 @@ fn pick_folder_dialog() -> Option<String> {
         if dialog.Show(windows::Win32::Foundation::HWND(std::ptr::null_mut())).is_ok() {
             if let Ok(item) = dialog.GetResult() {
                 if let Ok(display_name) = item.GetDisplayName(SIGDN_FILESYSPATH) {
-                    return Some(display_name.to_string().unwrap_or_default());
+                    let path_str = display_name.to_string().ok();
+                    CoTaskMemFree(Some(display_name.0 as *const _));
+                    return path_str;
                 }
             }
         }
