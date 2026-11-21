@@ -119,8 +119,8 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         || title == "Program Manager"
         || title == "Default IME"
         || title == "MSCTFIME UI"
-        || title == "Settings"
         || title == "Windows Input Experience"
+        || (state.dedup_by_pid && title == "Settings")
     {
         return BOOL(1);
     }
@@ -141,7 +141,11 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     }
 
     let (proc_name, exe_path) = get_process_info(pid);
-    if is_blacklisted_process(&proc_name) {
+    // Allow UWP app windows (hosted in ApplicationFrameHost) in window switcher,
+    // while keeping ApplicationFrameHost protected from process termination.
+    let allow_uwp_window = !state.dedup_by_pid
+        && proc_name.eq_ignore_ascii_case("applicationframehost.exe");
+    if !allow_uwp_window && is_blacklisted_process(&proc_name) {
         return BOOL(1);
     }
 

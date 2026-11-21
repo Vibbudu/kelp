@@ -41,6 +41,13 @@ pub fn record_clipboard_entry(text: &str) {
         Err(p) => p.into_inner(),
     };
 
+    // Fast path: unchanged top item does not need reordering or timestamp churn
+    if let Some(front) = guard.front() {
+        if front.text == stored_text {
+            return;
+        }
+    }
+
     // Remove existing duplicate if present
     guard.retain(|item| item.text != stored_text);
 
@@ -62,6 +69,12 @@ pub fn clear_clipboard_history() {
         Err(p) => p.into_inner(),
     };
     guard.clear();
+    drop(guard);
+
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        let _ = win_clip::clear_clipboard_native();
+    }
 }
 
 /// Synchronizes the current Windows system clipboard text into the in-memory history.
@@ -99,6 +112,24 @@ pub fn search_clipboard_query(raw_query: &str) -> Option<Vec<SearchResult>> {
     } else {
         lower.strip_prefix("cb ")?.trim()
     };
+
+    if matches!(filter_term, "clear" | "reset" | "wipe" | "empty") {
+        return Some(vec![SearchResult {
+            metadata: FileMetadata {
+                id: None,
+                name: "Clear Clipboard History".to_string(),
+                extension: "WindowsSetting".to_string(),
+                parent_folder: "Erase saved clipboard history and empty the Windows clipboard".to_string(),
+                full_path: "action:clear_clipboard_history".to_string(),
+                modified_date: 0,
+                size: 0,
+                file_type: FileType::Shortcut,
+            },
+            score: 2.0,
+            match_type: "WindowsSetting".to_string(),
+            icon_base64: None,
+        }]);
+    }
 
     // Sync current system clipboard first so the latest copied item is always visible in production
     #[cfg(not(test))]
@@ -148,9 +179,9 @@ pub fn search_clipboard_query(raw_query: &str) -> Option<Vec<SearchResult>> {
         let char_count = item.text.chars().count();
         let line_count = item.text.lines().count().max(1);
         let subtitle = if idx == 0 {
-            format!("Latest Clipboard • {} chars, {} line(s) — Press Enter to copy", char_count, line_count)
+            format!("Latest Clipboard • {} chars, {} line(s) - Press Enter to copy", char_count, line_count)
         } else {
-            format!("Clipboard #{} • {} chars, {} line(s) — Press Enter to copy", idx + 1, char_count, line_count)
+            format!("Clipboard #{} • {} chars, {} line(s) - Press Enter to copy", idx + 1, char_count, line_count)
         };
 
         results.push(SearchResult {
@@ -215,6 +246,28 @@ mod win_clip {
         fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hMem: *mut c_void) -> i32;
         fn GlobalFree(hMem: *mut c_void) -> *mut c_void;
+        fn GlobalSize(hMem: *mut c_void) -> usize;
+    }
+
+    unsafe fn open_clipboard_retry() -> bool {
+        for _ in 0..4 {
+            if OpenClipboard(null_mut()) != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    pub fn clear_clipboard_native() -> Result<(), String> {
+        unsafe {
+            if !open_clipboard_retry() {
+                return Err("Failed to open Windows clipboard".to_string());
+            }
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+            Ok(())
+        }
     }
 
     pub fn set_clipboard_text_native(text: &str) -> Result<(), String> {
@@ -222,15 +275,7 @@ mod win_clip {
         let byte_len = wide.len() * std::mem::size_of::<u16>();
 
         unsafe {
-            let mut opened = false;
-            for _ in 0..4 {
-                if OpenClipboard(null_mut()) != 0 {
-                    opened = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            if !opened {
+            if !open_clipboard_retry() {
                 return Err("Failed to open Windows clipboard".to_string());
             }
 
@@ -268,12 +313,18 @@ mod win_clip {
             if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
                 return None;
             }
-            if OpenClipboard(null_mut()) == 0 {
+            if !open_clipboard_retry() {
                 return None;
             }
 
             let hdata = GetClipboardData(CF_UNICODETEXT);
             if hdata.is_null() {
+                let _ = CloseClipboard();
+                return None;
+            }
+
+            let alloc_bytes = GlobalSize(hdata);
+            if alloc_bytes < 2 {
                 let _ = CloseClipboard();
                 return None;
             }
@@ -284,9 +335,10 @@ mod win_clip {
                 return None;
             }
 
-            let mut len = 0usize;
             const MAX_SCAN: usize = 65536;
-            while len < MAX_SCAN && *ptr.add(len) != 0 {
+            let max_u16 = (alloc_bytes / std::mem::size_of::<u16>()).min(MAX_SCAN);
+            let mut len = 0usize;
+            while len < max_u16 && *ptr.add(len) != 0 {
                 len += 1;
             }
 
@@ -302,15 +354,12 @@ mod win_clip {
 
 /// Copies UTF-8 text to the system clipboard and records it in the in-memory history.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    record_clipboard_entry(text);
     #[cfg(target_os = "windows")]
     {
-        win_clip::set_clipboard_text_native(text)
+        win_clip::set_clipboard_text_native(text)?;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(())
-    }
+    record_clipboard_entry(text);
+    Ok(())
 }
 
 /// Reads the current system clipboard UTF-8 text if available.
@@ -348,6 +397,10 @@ mod tests {
         let cb_matches = search_clipboard_query("cb first").unwrap();
         assert_eq!(cb_matches.len(), 1);
         assert!(cb_matches[0].metadata.name.contains("first item"));
+
+        let clear_cmd = search_clipboard_query("clip clear").unwrap();
+        assert_eq!(clear_cmd.len(), 1);
+        assert_eq!(clear_cmd[0].metadata.full_path, "action:clear_clipboard_history");
 
         let empty_filter = search_clipboard_query("cb nonexistent_xyz").unwrap();
         assert_eq!(empty_filter.len(), 1);

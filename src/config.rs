@@ -121,27 +121,45 @@ impl AppConfig {
     /// Loads the configuration file, or creates a default one if it doesn't exist.
     pub fn load_or_create(config_path: &Path) -> Self {
         if config_path.exists() {
-            if let Ok(content) = fs::read_to_string(config_path) {
-                if let Ok(config) = serde_json::from_str::<AppConfig>(&content) {
-                    info!("Loaded configuration from {:?}", config_path);
-                    return config;
+            match fs::read_to_string(config_path) {
+                Ok(content) => match serde_json::from_str::<AppConfig>(&content) {
+                    Ok(config) => {
+                        info!("Loaded configuration from {:?}", config_path);
+                        return config;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to parse {:?}: {}; backing up corrupt config", config_path, e);
+                        let backup_path = config_path.with_extension("json.corrupt.bak");
+                        let _ = fs::copy(config_path, &backup_path);
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("Failed to read {:?}: {}", config_path, e);
                 }
             }
         }
-        
+
         let default_config = Self::default();
         let _ = default_config.save(config_path);
         default_config
     }
 
-    /// Saves configuration to disk safely
+    /// Saves configuration to disk safely via a temporary file
     pub fn save(&self, config_path: &Path) -> std::io::Result<()> {
         if let Some(parent) = config_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        fs::write(config_path, json)?;
+        let tmp_path = config_path.with_extension("json.tmp");
+        if fs::write(&tmp_path, &json).is_ok() {
+            if fs::rename(&tmp_path, config_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                fs::write(config_path, json)?;
+            }
+        } else {
+            fs::write(config_path, json)?;
+        }
         info!("Saved configuration to {:?}", config_path);
         Ok(())
     }

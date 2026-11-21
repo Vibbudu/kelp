@@ -13,6 +13,15 @@ pub fn move_entry(src: &Path, dst_dir: &Path, overwrite: bool) -> Result<PathBuf
         return Err(format!("Destination is not a valid directory: {:?}", dst_dir));
     }
 
+    let is_dir = src.is_dir();
+    if is_dir {
+        if let (Ok(canon_src), Ok(canon_dst)) = (fs::canonicalize(src), fs::canonicalize(dst_dir)) {
+            if canon_dst == canon_src || canon_dst.starts_with(&canon_src) {
+                return Err("Cannot move a folder into itself".to_string());
+            }
+        }
+    }
+
     let file_name = src
         .file_name()
         .ok_or_else(|| "Invalid source path filename".to_string())?;
@@ -20,7 +29,7 @@ pub fn move_entry(src: &Path, dst_dir: &Path, overwrite: bool) -> Result<PathBuf
     let target_path = if overwrite {
         dst_dir.join(file_name)
     } else {
-        generate_collision_free_path(dst_dir, file_name)
+        generate_collision_free_path(dst_dir, file_name, is_dir)
     };
 
     // 1. Try atomic rename (super fast O(1) on same drive/volume)
@@ -64,6 +73,9 @@ fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
         let target_item = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &target_item)?;
@@ -74,16 +86,21 @@ fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Generates a unique collision-free path like "name (1).ext".
-fn generate_collision_free_path(dst_dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+/// Generates a unique collision-free path like "name (1).ext" (or "folder.v2 (1)" for directories).
+fn generate_collision_free_path(dst_dir: &Path, file_name: &std::ffi::OsStr, is_dir: bool) -> PathBuf {
     let base_path = dst_dir.join(file_name);
     if !base_path.exists() {
         return base_path;
     }
 
-    let file_path = Path::new(file_name);
-    let stem = file_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let ext = file_path.extension().map(|e| e.to_string_lossy().to_string());
+    let (stem, ext) = if is_dir {
+        (file_name.to_string_lossy().to_string(), None)
+    } else {
+        let file_path = Path::new(file_name);
+        let s = file_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let e = file_path.extension().map(|e| e.to_string_lossy().to_string());
+        (s, e)
+    };
 
     let mut counter = 1;
     loop {
@@ -103,6 +120,8 @@ fn generate_collision_free_path(dst_dir: &Path, file_name: &std::ffi::OsStr) -> 
 pub struct MoveSummary {
     pub moved: Vec<String>,
     pub failed: Vec<(String, String)>,
+    #[serde(skip)]
+    pub moved_pairs: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Moves multiple files or folders to a target directory.
@@ -110,12 +129,14 @@ pub fn move_entries(sources: &[String], destination: &str) -> MoveSummary {
     let dst_path = Path::new(destination);
     let mut moved = Vec::new();
     let mut failed = Vec::new();
+    let mut moved_pairs = Vec::new();
 
     for src_str in sources {
         let src_path = Path::new(src_str);
         match move_entry(src_path, dst_path, false) {
             Ok(new_path) => {
                 moved.push(new_path.to_string_lossy().to_string());
+                moved_pairs.push((src_path.to_path_buf(), new_path));
             }
             Err(e) => {
                 failed.push((src_str.clone(), e));
@@ -123,7 +144,11 @@ pub fn move_entries(sources: &[String], destination: &str) -> MoveSummary {
         }
     }
 
-    MoveSummary { moved, failed }
+    MoveSummary {
+        moved,
+        failed,
+        moved_pairs,
+    }
 }
 
 #[cfg(test)]
