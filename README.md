@@ -14,55 +14,69 @@
     &nbsp; · &nbsp;
     <a href="https://github.com/Vibbudu/kelp/releases">Download</a>
     &nbsp; · &nbsp;
+    <a href="https://youtu.be/buaemA1Ilvk">Watch Demo</a>
+    &nbsp; · &nbsp;
     <a href="https://github.com/Vibbudu/kelp/issues">Issues</a>
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha" />
+    <img src="https://img.shields.io/badge/version-2.2.0-blue" alt="Version 2.2.0" />
     <img src="https://img.shields.io/badge/platform-Windows-brightgreen" alt="Windows" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT" />
   </p>
+
+  <br />
+
+  <a href="https://youtu.be/buaemA1Ilvk">
+    <img src="assets/preview.jpg" alt="Kelp Demo Video" width="760" />
+  </a>
+  <br />
+  <sub><a href="https://youtu.be/buaemA1Ilvk">Watch "windows is way too slow... so I built kelp" on YouTube</a></sub>
 </div>
 
 ---
 
 ## About
 
-Kelp is a keyboard-driven launcher for Windows.
+Kelp is a keyboard-driven launcher for Windows written in Rust.
 
-Press `Alt + Space`, type what you're looking for, and open it.
-
-It is built to be fast, simple, and lightweight, with real-time indexing and intelligent search that gets out of the way when you're done.
+Press `Alt + Space`, type what you need, and hit `Enter`. It indexes your apps and files in real time, learns from what you open, and stays out of your way when you're done.
 
 ## Downloads
 
-Kelp is currently in public alpha. Unexpected issues may occur.
-
-<a href="https://github.com/Vibbudu/kelp/releases">Download Kelp</a>
+Grab the latest Windows installer from the [Releases](https://github.com/Vibbudu/kelp/releases) page.
 
 ## Features
 
-* Fast search
-* Fuzzy matching
-* Application and file search
-* Real-time indexing
-* Search by file extension
+* Fast fuzzy, acronym, prefix, and typo-tolerant search
+* Application, UWP/Store app, and file indexing with real-time file watching
+* Extension and category filters (`.pdf`, `images`, `music`, `code`)
 * Usage-based result ranking
-* Keyboard-first controls
-* Low resource usage
+* Built-in calculator, percentage math, base conversion, and unit conversion
+* Clipboard history (`clip`, `cb`, `clip clear`)
+* Window switcher (`win`) and process killer (`kill`)
+* Quick developer tools (`uuid`, `now`/`epoch`, `base64`, `url`, color conversion, `pw`, `count`)
+* Windows settings, theme switching, media transport controls, and power timers
+* Customizable hotkey, web shortcuts, bang search (`!b`), search paths, and exclusions
+* System tray integration and low memory footprint
 
 ## Keyboard shortcuts
 
-| Shortcut      | Action           |
-| ------------- | ---------------- |
-| `Alt + Space` | Open Kelp        |
-| `↑` `↓`       | Navigate results |
-| `Enter`       | Open             |
-| `Esc`         | Close            |
+| Shortcut | Action |
+| --- | --- |
+| `Alt + Space` | Toggle Kelp (customizable in Settings) |
+| `↑` `↓` | Navigate results |
+| `Enter` | Open / run selected item |
+| `Ctrl + 1`..`9` | Quick-launch top results |
+| `Ctrl + C` | Copy selected result value or path |
+| `→` | Open file actions / preview / timer panel |
+| `←` | Go back from actions or folder view |
+| `Ctrl + Space` / `←` / `→` | Control media playback (when search bar is empty) |
+| `Esc` | Clear query, go back, or close Kelp |
 
 ## Development
 
-Kelp is built for Windows using Rust.
+Kelp is built for Windows using Rust, `tao`, `wry`, and SQLite.
 
 ### Requirements
 
@@ -82,18 +96,6 @@ For a release build:
 ```bash
 cargo build --release
 ```
-
-## Roadmap
-
-Kelp is actively developed.
-
-Planned features include:
-
-* System tray support
-* Web search shortcuts
-* Custom indexing paths
-* Calculator and unit conversion
-* More ways to customize search
 
 ## Contributing
 
