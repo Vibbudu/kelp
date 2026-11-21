@@ -64,9 +64,13 @@ fn format_number(val: f64) -> String {
     // Avoid "-0" and floating-point cancellation noise
     let val = if val.abs() < 1e-15 { 0.0 } else { val };
 
-    if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
+    if val == 0.0 {
+        "0".to_string()
+    } else if val.abs() < 1e-5 {
+        format!("{:.6e}", val)
+    } else if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
         format!("{}", val.round() as i64)
-    } else if val.abs() >= 1e12 || (val.abs() > 0.0 && val.abs() < 1e-5) {
+    } else if val.abs() >= 1e12 {
         format!("{:.6e}", val)
     } else {
         // Format up to 8 decimal places and strip trailing zeros
