@@ -30,6 +30,7 @@ pub fn evaluate_query(raw_query: &str) -> Option<SearchResult> {
     })
 }
 
+/// Parses and evaluates a raw calculator or conversion query.
 pub fn evaluate_raw(raw_query: &str) -> Option<CalcOutput> {
     let trimmed = raw_query.trim();
     if trimmed.is_empty() {
