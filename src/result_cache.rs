@@ -28,6 +28,11 @@ impl ResultCache {
     pub fn stats(&self) -> (usize, usize) {
         (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
     }
+
+    /// Returns the configured maximum query capacity.
+    pub fn capacity(&self) -> usize {
+        self.max_capacity
+    }
 }
 
 impl Default for ResultCache {
