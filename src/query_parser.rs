@@ -94,5 +94,9 @@ mod tests {
         let q6 = parse_query("   ");
         assert_eq!(q6.extension_filter, None);
         assert!(q6.terms.is_empty());
+
+        let q7 = parse_query(".rs main");
+        assert_eq!(q7.extension_filter, Some("rs".to_string()));
+        assert_eq!(q7.terms, vec!["main".to_string()]);
     }
 }
