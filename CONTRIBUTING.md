@@ -42,3 +42,9 @@ Submit your PR to the `develop` branch (or `main` branch depending on release st
 ## Code Style
 
 Run `cargo fmt --check` and `cargo test` before opening a pull request.
+
+## Running Unit Tests
+
+```bash
+cargo test
+```
