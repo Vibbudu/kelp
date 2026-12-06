@@ -1402,5 +1402,6 @@ mod tests {
         // Zero and whitespace trimming
         assert_eq!(evaluate_raw("  0 + 0  ").unwrap().copy_value, "0");
         assert_eq!(evaluate_raw("255 in hex").unwrap().copy_value, "0xFF");
+        assert_eq!(evaluate_raw("16 in binary").unwrap().copy_value, "0b10000");
     }
 }
