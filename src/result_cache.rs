@@ -33,6 +33,14 @@ impl ResultCache {
     pub fn capacity(&self) -> usize {
         self.max_capacity
     }
+
+    /// Returns the number of cached queries currently stored.
+    pub fn len(&self) -> usize {
+        match self.inner.lock() {
+            Ok(guard) => guard.order.len(),
+            Err(poisoned) => poisoned.into_inner().order.len(),
+        }
+    }
 }
 
 impl Default for ResultCache {
