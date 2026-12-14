@@ -37,6 +37,10 @@ pub struct AppConfig {
     pub first_run: bool,
     #[serde(default = "default_web_shortcuts")]
     pub web_shortcuts: Vec<WebShortcut>,
+    #[serde(default)]
+    pub pinned_items: Vec<PinnedItem>,
+    #[serde(default)]
+    pub config_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -48,8 +52,22 @@ pub struct WebShortcut {
     pub icon: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PinnedItem {
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub extension: String,
+    #[serde(default)]
+    pub parent_folder: String,
+    pub file_type: String,
+    #[serde(default)]
+    pub match_type: String,
+}
+
 fn default_web_shortcuts() -> Vec<WebShortcut> {
     vec![
+        WebShortcut { name: "WhatsApp Web".to_string(), alias: "wa".to_string(), url: "https://web.whatsapp.com".to_string(), icon: Some("forum".to_string()) },
         WebShortcut { name: "YouTube".to_string(), alias: "yt".to_string(), url: "https://youtube.com".to_string(), icon: Some("smart_display".to_string()) },
         WebShortcut { name: "GitHub".to_string(), alias: "gh".to_string(), url: "https://github.com".to_string(), icon: Some("code".to_string()) },
         WebShortcut { name: "Gmail".to_string(), alias: "gmail".to_string(), url: "https://mail.google.com".to_string(), icon: Some("mail".to_string()) },
@@ -72,11 +90,13 @@ fn default_excluded_paths() -> Vec<String> { Vec::new() }
 
 fn default_extensions() -> Vec<String> {
     let exts = [
-        "exe", "lnk", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf",
+        "", "exe", "lnk", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf",
         "json", "xml", "yaml", "yml", "csv", "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico",
-        "mp4", "mkv", "mov", "avi", "mp3", "wav", "flac", "zip", "rar", "7z", "tar", "gz",
-        "rs", "cpp", "c", "h", "py", "js", "ts", "java", "cs", "html", "css", "toml",
-        "bat", "cmd", "ps1", "msi", "msix"
+        "svg", "mp4", "mkv", "mov", "avi", "mp3", "wav", "flac", "zip", "rar", "7z", "tar", "gz",
+        "rs", "cpp", "c", "h", "py", "js", "ts", "tsx", "jsx", "java", "cs", "html", "css", "toml",
+        "bat", "cmd", "ps1", "psm1", "msi", "msix", "sql", "env", "log", "ini", "cfg", "conf",
+        "iso", "vue", "svelte", "dart", "apk", "epub", "m4a", "ogg", "opus", "wasm", "sh",
+        "go", "rb", "php", "swift", "kt", "kts", "lua", "reg", "url"
     ];
     exts.iter().map(|s| s.to_string()).collect()
 }
@@ -113,6 +133,8 @@ impl Default for AppConfig {
             web_bang_prefix: default_web_bang(),
             first_run: true,
             web_shortcuts: default_web_shortcuts(),
+            pinned_items: Vec::new(),
+            config_version: 1,
         }
     }
 }
@@ -122,7 +144,26 @@ impl AppConfig {
     pub fn load_or_create(config_path: &Path) -> Self {
         if config_path.exists() {
             if let Ok(content) = fs::read_to_string(config_path) {
-                if let Ok(config) = serde_json::from_str::<AppConfig>(&content) {
+                if let Ok(mut config) = serde_json::from_str::<AppConfig>(&content) {
+                    if config.config_version < 1 {
+                        let has_whatsapp = config.web_shortcuts.iter().any(|sc| {
+                            sc.alias.eq_ignore_ascii_case("wa")
+                                || sc.url.to_lowercase().contains("web.whatsapp.com")
+                        });
+                        if !has_whatsapp {
+                            config.web_shortcuts.insert(
+                                0,
+                                WebShortcut {
+                                    name: "WhatsApp Web".to_string(),
+                                    alias: "wa".to_string(),
+                                    url: "https://web.whatsapp.com".to_string(),
+                                    icon: Some("forum".to_string()),
+                                },
+                            );
+                        }
+                        config.config_version = 1;
+                        let _ = config.save(config_path);
+                    }
                     info!("Loaded configuration from {:?}", config_path);
                     return config;
                 }
@@ -140,9 +181,40 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         fs::write(config_path, json)?;
         info!("Saved configuration to {:?}", config_path);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_loads_legacy_and_adds_whatsapp_once() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "kelp_test_cfg_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cfg_path = temp_dir.join("config.json");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(&cfg_path, r#"{"hotkey": "Alt+Space", "web_shortcuts": [{"name": "YouTube", "alias": "yt", "url": "https://youtube.com"}]}"#).unwrap();
+
+        let loaded = AppConfig::load_or_create(&cfg_path);
+        assert_eq!(loaded.config_version, 1);
+        assert!(loaded.pinned_items.is_empty());
+        assert!(loaded.web_shortcuts.iter().any(|s| s.alias == "wa" && s.url == "https://web.whatsapp.com"));
+
+        // If user deletes WhatsApp Web, reloading must NOT re-add it
+        let mut modified = loaded.clone();
+        modified.web_shortcuts.retain(|s| s.alias != "wa");
+        modified.save(&cfg_path).unwrap();
+
+        let reloaded = AppConfig::load_or_create(&cfg_path);
+        assert!(!reloaded.web_shortcuts.iter().any(|s| s.alias == "wa"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

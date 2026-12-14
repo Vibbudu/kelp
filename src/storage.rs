@@ -54,7 +54,7 @@ impl Storage {
                 name TEXT NOT NULL,
                 extension TEXT NOT NULL,
                 parent_folder TEXT NOT NULL,
-                full_path TEXT NOT NULL UNIQUE,
+                full_path TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 modified_date INTEGER NOT NULL,
                 size INTEGER NOT NULL,
                 file_type TEXT NOT NULL

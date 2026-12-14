@@ -51,9 +51,17 @@ impl UIBridge {
         let config_c = app_config.clone();
 
         // 4. Spawn non-blocking background crawler (initial or incremental)
-        let paths_bg = paths_to_watch.to_vec();
+        let mut combined_paths = paths_to_watch.to_vec();
+        for p in &app_config.search_paths {
+            if !combined_paths.iter().any(|existing| existing.eq_ignore_ascii_case(p)) {
+                combined_paths.push(p.clone());
+            }
+        }
+
+        let paths_bg = combined_paths.clone();
         let storage_bg = storage.clone();
         let index_bg = Arc::clone(&index);
+        let cache_bg = Arc::clone(&cache);
         let config_thread = config_c.clone();
         let is_initial = index.len() == 0;
         let is_indexing = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -74,6 +82,7 @@ impl UIBridge {
                         if let Ok(new_files) = storage_bg.load_all_files() {
                             index_bg.rebuild(new_files);
                         }
+                        cache_bg.clear();
                     }
                     Err(e) => {
                         error!("Background indexing failed: {}", e);
@@ -85,7 +94,7 @@ impl UIBridge {
 
         // 5. Setup Watcher & Event Channel
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let watcher = FileWatcher::new(paths_to_watch, tx, app_config.clone())?;
+        let watcher = FileWatcher::new(&combined_paths, tx, app_config.clone())?;
 
         let watcher_index = Arc::clone(&index);
         let watcher_storage = storage.clone();
@@ -507,48 +516,88 @@ impl UIBridge {
         // 3b. Evaluate Quick Developer & Productivity Tools
         let tool_results = crate::quick_tools::evaluate_quick_tool(trimmed);
 
-        // 3c. Website Shortcuts Matching
+        // 3c. Website Shortcuts & Pinned Items Matching
+        let cfg = self.get_config();
         let mut exact_shortcuts = Vec::new();
         let mut prefix_shortcuts = Vec::new();
-        {
-            let cfg = self.get_config();
-            for sc in &cfg.web_shortcuts {
-                if sc.alias.eq_ignore_ascii_case(trimmed) {
-                    exact_shortcuts.push(SearchResult {
-                        metadata: crate::models::FileMetadata {
-                            id: None,
-                            name: sc.name.clone(),
-                            extension: String::new(),
-                            parent_folder: format!("{} (Website Shortcut)", sc.url),
-                            full_path: sc.url.clone(),
-                            modified_date: 0,
-                            size: 0,
-                            file_type: crate::models::FileType::Shortcut,
-                        },
-                        score: 1.0,
-                        match_type: "WebShortcut".to_string(),
-                        icon_base64: None,
-                    });
-                } else if sc.alias.to_lowercase().starts_with(&lower)
-                    || (lower.len() >= 2 && sc.name.to_lowercase().starts_with(&lower))
-                {
-                    prefix_shortcuts.push(SearchResult {
-                        metadata: crate::models::FileMetadata {
-                            id: None,
-                            name: sc.name.clone(),
-                            extension: String::new(),
-                            parent_folder: format!("{} (Website Shortcut)", sc.url),
-                            full_path: sc.url.clone(),
-                            modified_date: 0,
-                            size: 0,
-                            file_type: crate::models::FileType::Shortcut,
-                        },
-                        score: 0.85,
-                        match_type: "WebShortcut".to_string(),
-                        icon_base64: None,
-                    });
-                }
+        let mut matched_pinned_items = Vec::new();
+
+        for sc in &cfg.web_shortcuts {
+            let alias_lower = sc.alias.to_lowercase();
+            let name_lower = sc.name.to_lowercase();
+            if sc.alias.eq_ignore_ascii_case(trimmed) {
+                exact_shortcuts.push(SearchResult {
+                    metadata: crate::models::FileMetadata {
+                        id: None,
+                        name: sc.name.clone(),
+                        extension: String::new(),
+                        parent_folder: format!("{} (Website Shortcut)", sc.url),
+                        full_path: sc.url.clone(),
+                        modified_date: 0,
+                        size: 0,
+                        file_type: crate::models::FileType::Shortcut,
+                    },
+                    score: 1.0,
+                    match_type: "WebShortcut".to_string(),
+                    icon_base64: None,
+                });
+            } else if alias_lower.starts_with(&lower)
+                || (lower.len() >= 2 && name_lower.starts_with(&lower))
+            {
+                prefix_shortcuts.push(SearchResult {
+                    metadata: crate::models::FileMetadata {
+                        id: None,
+                        name: sc.name.clone(),
+                        extension: String::new(),
+                        parent_folder: format!("{} (Website Shortcut)", sc.url),
+                        full_path: sc.url.clone(),
+                        modified_date: 0,
+                        size: 0,
+                        file_type: crate::models::FileType::Shortcut,
+                    },
+                    score: 0.85,
+                    match_type: "WebShortcut".to_string(),
+                    icon_base64: None,
+                });
+            } else if lower.len() >= 3 && (name_lower.contains(&lower) || alias_lower.contains(&lower)) {
+                prefix_shortcuts.push(SearchResult {
+                    metadata: crate::models::FileMetadata {
+                        id: None,
+                        name: sc.name.clone(),
+                        extension: String::new(),
+                        parent_folder: format!("{} (Website Shortcut)", sc.url),
+                        full_path: sc.url.clone(),
+                        modified_date: 0,
+                        size: 0,
+                        file_type: crate::models::FileType::Shortcut,
+                    },
+                    score: 0.80,
+                    match_type: "WebShortcut".to_string(),
+                    icon_base64: None,
+                });
             }
+        }
+
+        // Collect pinned items whose name matches query (so manually pinned files/folders outside scan roots also appear)
+        let pinned_paths: std::collections::HashSet<String> = cfg
+            .pinned_items
+            .iter()
+            .map(|p| p.path.to_lowercase().trim().to_string())
+            .collect();
+
+        for pinned in &cfg.pinned_items {
+            if pinned.name.to_lowercase().contains(&lower) {
+                matched_pinned_items.push(Self::pinned_item_to_search_result(pinned, 1.25));
+            }
+        }
+
+        // Prioritize pinned file/folder results ahead of unpinned index results
+        if !pinned_paths.is_empty() {
+            results.sort_by(|a, b| {
+                let a_pin = pinned_paths.contains(a.metadata.full_path.to_lowercase().trim());
+                let b_pin = pinned_paths.contains(b.metadata.full_path.to_lowercase().trim());
+                b_pin.cmp(&a_pin)
+            });
         }
 
         // 3d. Search Windows Settings, Quick Actions & System Tools
@@ -561,6 +610,7 @@ impl UIBridge {
         let mut merged = Vec::with_capacity(
             1 + tool_results.len()
                 + exact_shortcuts.len()
+                + matched_pinned_items.len()
                 + high_settings.len()
                 + prefix_shortcuts.len()
                 + results.len()
@@ -572,15 +622,54 @@ impl UIBridge {
         }
         merged.extend(tool_results);
         merged.extend(exact_shortcuts);
+        merged.extend(matched_pinned_items);
         merged.extend(high_settings);
         merged.extend(prefix_shortcuts);
         merged.extend(results);
         merged.extend(other_settings);
 
-        let mut results = merged;
+        // Deduplicate merged results:
+        // 1. Prevent exact path collisions (case-insensitive)
+        // 2. Prevent application/setting name collisions (e.g. Task Manager in windows_settings vs Task Manager.lnk in Start Menu)
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut deduplicated = Vec::with_capacity(merged.len());
 
-        // 4. Hard Limit at 15 results
-        let max_res = self.get_config().max_results.clamp(5, 30);
+        for item in merged {
+            let norm_name = item.metadata.name.to_lowercase().trim().to_string();
+            let norm_path = item.metadata.full_path.to_lowercase().trim().to_string();
+
+            if seen_keys.contains(&norm_path) {
+                continue;
+            }
+
+            let is_app_or_setting = item.metadata.file_type == crate::models::FileType::Application
+                || item.metadata.file_type == crate::models::FileType::Shortcut
+                || item.match_type == "WindowsSetting";
+
+            if is_app_or_setting {
+                let clean_name = norm_name
+                    .strip_suffix(".exe")
+                    .or_else(|| norm_name.strip_suffix(".lnk"))
+                    .or_else(|| norm_name.strip_suffix(" - shortcut"))
+                    .unwrap_or(&norm_name)
+                    .trim()
+                    .to_string();
+
+                let app_key = format!("app:{}", clean_name);
+                if seen_keys.contains(&app_key) {
+                    continue;
+                }
+                seen_keys.insert(app_key);
+            }
+
+            seen_keys.insert(norm_path);
+            deduplicated.push(item);
+        }
+
+        let mut results = deduplicated;
+
+        // 4. Hard Limit at max results
+        let max_res = cfg.max_results.clamp(5, 30);
         results.truncate(max_res);
 
         // 5. Populate Base64 icon strings for file/app results (cached)
@@ -669,7 +758,7 @@ impl UIBridge {
         }
     }
 
-    /// Updates the in-memory AppConfig reference.
+    /// Updates the in-memory AppConfig reference and clears stale cached search results.
     pub fn update_config(&self, config: crate::config::AppConfig) {
         match self.config.write() {
             Ok(mut guard) => *guard = config,
@@ -678,6 +767,125 @@ impl UIBridge {
                 *poisoned.into_inner() = config;
             }
         }
+        self.cache.clear();
+    }
+
+    /// Converts a PinnedItem into a displayable SearchResult with appropriate metadata and icon.
+    fn pinned_item_to_search_result(item: &crate::config::PinnedItem, score: f64) -> SearchResult {
+        let ft_lower = item.file_type.to_lowercase();
+        let file_type = if ft_lower == "folder" || ft_lower == "directory" {
+            crate::models::FileType::Folder
+        } else if ft_lower == "application" {
+            crate::models::FileType::Application
+        } else if ft_lower == "shortcut" || ft_lower == "webshortcut" {
+            crate::models::FileType::Shortcut
+        } else {
+            crate::models::FileType::File
+        };
+
+        let is_web_or_virtual = item.path.starts_with("http://")
+            || item.path.starts_with("https://")
+            || item.path.starts_with("shell:")
+            || item.path.starts_with("action:")
+            || item.path.starts_with("ms-settings:")
+            || item.path.starts_with("ms-screenclip:");
+
+        let mut parent_folder = item.parent_folder.clone();
+        if !is_web_or_virtual && !Path::new(&item.path).exists() {
+            parent_folder = "Missing path — press Ctrl+K to unpin".to_string();
+        } else if parent_folder.is_empty() {
+            if item.path.starts_with("http://") || item.path.starts_with("https://") {
+                parent_folder = format!("{} (Pinned Website)", item.path);
+            } else {
+                parent_folder = Path::new(&item.path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+            }
+        }
+
+        let match_type = if !item.match_type.is_empty() {
+            item.match_type.clone()
+        } else if item.path.starts_with("http://") || item.path.starts_with("https://") {
+            "WebShortcut".to_string()
+        } else {
+            file_type.as_str().to_string()
+        };
+
+        let meta = FileMetadata {
+            id: None,
+            name: item.name.clone(),
+            extension: item.extension.clone(),
+            parent_folder,
+            full_path: item.path.clone(),
+            modified_date: 0,
+            size: 0,
+            file_type,
+        };
+
+        let icon_base64 = if matches!(
+            match_type.as_str(),
+            "WebShortcut" | "WindowsSetting" | "SystemCommand"
+        ) {
+            None
+        } else {
+            Some(crate::utilities::get_icon_cached(&meta))
+        };
+
+        SearchResult {
+            metadata: meta,
+            score,
+            match_type,
+            icon_base64,
+        }
+    }
+
+    /// Returns SearchResult items for all user-pinned apps, websites, folders, and files.
+    pub fn get_pinned_search_results(&self) -> Vec<SearchResult> {
+        let cfg = self.get_config();
+        cfg.pinned_items
+            .iter()
+            .map(|item| Self::pinned_item_to_search_result(item, 1.0))
+            .collect()
+    }
+
+    /// Toggles an item in `pinned_items`, saves `config.json`, and clears query cache.
+    /// Returns `(is_now_pinned, updated_config)`.
+    pub fn toggle_pin(&self, item: crate::config::PinnedItem) -> (bool, crate::config::AppConfig) {
+        let cfg_path = crate::utilities::get_app_data_dir().join("config.json");
+        self.toggle_pin_with_path(item, Some(&cfg_path))
+    }
+
+    /// Toggles an item in `pinned_items` and optionally persists to the given config path.
+    pub fn toggle_pin_with_path(
+        &self,
+        item: crate::config::PinnedItem,
+        config_path: Option<&Path>,
+    ) -> (bool, crate::config::AppConfig) {
+        let mut cfg = match self.config.write() {
+            Ok(guard) => guard,
+            Err(p) => p.into_inner(),
+        };
+
+        let target_lower = item.path.trim().to_lowercase();
+        let existing_idx = cfg
+            .pinned_items
+            .iter()
+            .position(|p| p.path.trim().to_lowercase() == target_lower);
+
+        let is_now_pinned = if let Some(idx) = existing_idx {
+            cfg.pinned_items.remove(idx);
+            false
+        } else {
+            cfg.pinned_items.push(item);
+            true
+        };
+
+        if let Some(path) = config_path {
+            let _ = cfg.save(path);
+        }
+        self.cache.clear();
+        (is_now_pinned, cfg.clone())
     }
 
     /// Immediately purges an excluded path from RAM index and deletes from SQLite without full rebuild.
@@ -946,6 +1154,65 @@ mod tests {
         assert_eq!(win_empty.len(), 1);
         assert_eq!(win_empty[0].match_type, "WindowCommandHint");
         assert_eq!(win_empty[0].metadata.full_path, "win_cmd_hint");
+
+        // 11. WhatsApp Web default shortcut matches by alias ('wa'), prefix ('whats'), and contains ('calendar')
+        let (res_wa, _) = bridge.search("wa");
+        assert!(res_wa.iter().any(|r| r.metadata.name == "WhatsApp Web" && r.metadata.full_path == "https://web.whatsapp.com"));
+        let (res_cal, _) = bridge.search("calendar");
+        assert!(res_cal.iter().any(|r| r.metadata.name == "Google Calendar"));
+
+        // 12. Pinning lifecycle: toggle pin on WebShortcut + custom Folder, hydrate results, search boost, and unpin
+        let test_cfg_path = temp_dir.join("config.json");
+        let (pinned_now, cfg1) = bridge.toggle_pin_with_path(
+            crate::config::PinnedItem {
+                name: "WhatsApp Web".to_string(),
+                path: "https://web.whatsapp.com".to_string(),
+                extension: String::new(),
+                parent_folder: "https://web.whatsapp.com (Website Shortcut)".to_string(),
+                file_type: "Shortcut".to_string(),
+                match_type: "WebShortcut".to_string(),
+            },
+            Some(&test_cfg_path),
+        );
+        assert!(pinned_now);
+        assert_eq!(cfg1.pinned_items.len(), 1);
+
+        let (pinned_dir_now, _) = bridge.toggle_pin_with_path(
+            crate::config::PinnedItem {
+                name: "CustomArchiveFolder".to_string(),
+                path: temp_dir.to_string_lossy().to_string(),
+                extension: String::new(),
+                parent_folder: String::new(),
+                file_type: "Folder".to_string(),
+                match_type: "Folder".to_string(),
+            },
+            Some(&test_cfg_path),
+        );
+        assert!(pinned_dir_now);
+
+        let pinned_results = bridge.get_pinned_search_results();
+        assert_eq!(pinned_results.len(), 2);
+        assert_eq!(pinned_results[0].metadata.name, "WhatsApp Web");
+        assert_eq!(pinned_results[1].metadata.file_type, crate::models::FileType::Folder);
+
+        // Manually pinned folder outside search_paths should be found by search
+        let (res_pinned_dir, _) = bridge.search("CustomArchiveFolder");
+        assert!(res_pinned_dir.iter().any(|r| r.metadata.name == "CustomArchiveFolder"));
+
+        // Unpin removes it cleanly
+        let (pinned_after, cfg2) = bridge.toggle_pin_with_path(
+            crate::config::PinnedItem {
+                name: "WhatsApp Web".to_string(),
+                path: "https://web.whatsapp.com".to_string(),
+                extension: String::new(),
+                parent_folder: String::new(),
+                file_type: "Shortcut".to_string(),
+                match_type: "WebShortcut".to_string(),
+            },
+            Some(&test_cfg_path),
+        );
+        assert!(!pinned_after);
+        assert_eq!(cfg2.pinned_items.len(), 1);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

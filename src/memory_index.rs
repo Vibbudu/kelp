@@ -66,7 +66,7 @@ impl MemoryIndex {
                 poisoned.into_inner()
             }
         };
-        if let Some(pos) = inner.files.iter().position(|f| f.full_path == file.full_path) {
+        if let Some(pos) = inner.files.iter().position(|f| f.full_path.eq_ignore_ascii_case(&file.full_path)) {
             inner.files[pos] = file;
         } else {
             inner.files.push(file);
@@ -87,7 +87,7 @@ impl MemoryIndex {
             }
         };
         for file in files {
-            if let Some(pos) = inner.files.iter().position(|f| f.full_path == file.full_path) {
+            if let Some(pos) = inner.files.iter().position(|f| f.full_path.eq_ignore_ascii_case(&file.full_path)) {
                 inner.files[pos] = file;
             } else {
                 inner.files.push(file);
@@ -106,7 +106,7 @@ impl MemoryIndex {
             }
         };
         let original_len = inner.files.len();
-        inner.files.retain(|f| f.full_path != path);
+        inner.files.retain(|f| !f.full_path.eq_ignore_ascii_case(path));
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }
@@ -125,7 +125,7 @@ impl MemoryIndex {
             }
         };
         let original_len = inner.files.len();
-        inner.files.retain(|f| !paths.iter().any(|p| f.full_path == *p));
+        inner.files.retain(|f| !paths.iter().any(|p| f.full_path.eq_ignore_ascii_case(p)));
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }
@@ -141,7 +141,8 @@ impl MemoryIndex {
             }
         };
         let original_len = inner.files.len();
-        inner.files.retain(|f| !f.full_path.starts_with(prefix));
+        let prefix_lower = prefix.to_lowercase();
+        inner.files.retain(|f| !f.full_path.to_lowercase().starts_with(&prefix_lower));
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }
@@ -160,7 +161,11 @@ impl MemoryIndex {
             }
         };
         let original_len = inner.files.len();
-        inner.files.retain(|f| !prefixes.iter().any(|prefix| f.full_path.starts_with(prefix)));
+        let prefixes_lower: Vec<String> = prefixes.iter().map(|p| p.to_lowercase()).collect();
+        inner.files.retain(|f| {
+            let f_lower = f.full_path.to_lowercase();
+            !prefixes_lower.iter().any(|prefix| f_lower.starts_with(prefix))
+        });
         if inner.files.len() != original_len {
             inner.rebuild_index();
         }

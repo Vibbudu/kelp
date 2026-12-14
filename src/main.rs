@@ -85,6 +85,12 @@ enum IpcMessage {
     MediaControl { action: String },
     #[serde(rename = "execute_setting")]
     ExecuteSetting { action: String },
+    #[serde(rename = "get_pinned_results")]
+    GetPinnedResults,
+    #[serde(rename = "toggle_pin")]
+    TogglePin { item: engine::config::PinnedItem },
+    #[serde(rename = "pick_file")]
+    PickFile { #[serde(default)] context: String },
 }
 
 #[derive(Debug)]
@@ -107,6 +113,8 @@ enum UserEvent {
     SaveSettingsRequest { config: Box<engine::config::AppConfig> },
     PickFolderRequest { context: String },
     FolderPicked { path: Option<String>, context: String },
+    PickFileRequest { context: String },
+    FilePicked { path: Option<String>, context: String },
     AddExclusionRequest { path: String },
     RemoveExclusionRequest { path: String },
     ReindexRequest,
@@ -123,6 +131,15 @@ enum UserEvent {
     MediaStateReady { state_json: String },
     MediaControlRequest { action: String },
     ExecuteSettingRequest { action: String },
+    GetPinnedResultsRequest,
+    PinnedResultsReady { results_json: String },
+    TogglePinRequest { item: engine::config::PinnedItem },
+    TogglePinCompleted {
+        is_pinned: bool,
+        item_name: String,
+        config_json: String,
+        pinned_results_json: String,
+    },
     TrayIcon(tray_icon::TrayIconEvent),
     MenuEvent(tray_icon::menu::MenuEvent),
 }
@@ -451,6 +468,9 @@ async fn main() {
                             IpcMessage::GetMediaState => UserEvent::GetMediaStateRequest,
                             IpcMessage::MediaControl { action } => UserEvent::MediaControlRequest { action },
                             IpcMessage::ExecuteSetting { action } => UserEvent::ExecuteSettingRequest { action },
+                            IpcMessage::GetPinnedResults => UserEvent::GetPinnedResultsRequest,
+                            IpcMessage::TogglePin { item } => UserEvent::TogglePinRequest { item },
+                            IpcMessage::PickFile { context } => UserEvent::PickFileRequest { context },
                         };
                         let _ = proxy.send_event(event);
                     }
@@ -518,8 +538,17 @@ async fn main() {
                             "hotkey": current_config.hotkey,
                             "is_indexing": engine.is_indexing(),
                         }).to_string();
-                        let script = format!("if (window.setSettings) {{ window.setSettings({}, {}); }}", config_json, stats_json);
+                        let script = format!("if (window.setSettings) {{ window.setSettings({}, {}); }}", sanitize_json_for_js(&config_json), sanitize_json_for_js(&stats_json));
                         let _ = webview.evaluate_script(&script);
+
+                        // Push initial hydrated pinned items
+                        let proxy_pin = event_loop_proxy.clone();
+                        let engine_pin = engine.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let pinned = engine_pin.get_pinned_search_results();
+                            let json = serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                            let _ = proxy_pin.send_event(UserEvent::PinnedResultsReady { results_json: json });
+                        });
 
                         let debug_startup = std::env::var("DEBUG_STARTUP")
                             .map(|v| v.to_lowercase() == "true")
@@ -550,8 +579,12 @@ async fn main() {
                                 }
                                 let _ = webview.evaluate_script("showLauncher()");
                                 let proxy_media = event_loop_proxy.clone();
+                                let engine_pin = engine.clone();
                                 tokio::task::spawn_blocking(move || {
                                     engine::clipboard::sync_system_clipboard();
+                                    let pinned = engine_pin.get_pinned_search_results();
+                                    let pinned_json = serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                                    let _ = proxy_media.send_event(UserEvent::PinnedResultsReady { results_json: pinned_json });
                                     let state = engine::media_control::get_current_media_state().unwrap_or_default();
                                     let json = serde_json::to_string(&state).unwrap_or_else(|_| "{}".to_string());
                                     let _ = proxy_media.send_event(UserEvent::MediaStateReady { state_json: json });
@@ -606,10 +639,12 @@ async fn main() {
                             info!("[Search] Dropping stale search result for query_id={}", query_id);
                             // Don't push results to webview — a newer query is in progress
                         } else {
+                            let safe_results = sanitize_json_for_js(&results_json);
                             let script = if let Some(ref dbg) = debug_json {
-                                format!("setResults({}, {})", results_json, dbg)
+                                let safe_dbg = sanitize_json_for_js(dbg);
+                                format!("setResults({}, {})", safe_results, safe_dbg)
                             } else {
-                                format!("setResults({}, null)", results_json)
+                                format!("setResults({}, null)", safe_results)
                             };
                             if let Err(e) = webview.evaluate_script(&script) {
                                 error!("Failed to push results to webview: {:?}", e);
@@ -617,7 +652,11 @@ async fn main() {
                         }
                     }
                     UserEvent::SelectRequest { query, path } => {
-                        if path == "kill_cmd_hint" || path == "clipboard_empty_hint" || path == "win_cmd_hint" {
+                        if path == "kill_cmd_hint"
+                            || path == "clipboard_empty_hint"
+                            || path == "win_cmd_hint"
+                            || path == "__empty_folder_hint__"
+                        {
                             return;
                         }
                         if let Some(copy_text) = path.strip_prefix("copy:") {
@@ -706,8 +745,8 @@ async fn main() {
                                 }
                             };
 
-                            let mut dirs_list = Vec::new();
-                            let mut files_list = Vec::new();
+                            let mut dirs_list: Vec<(String, std::path::PathBuf, std::fs::Metadata)> = Vec::new();
+                            let mut files_list: Vec<(String, std::path::PathBuf, std::fs::Metadata)> = Vec::new();
 
                             for entry in dir {
                                 let entry = match entry {
@@ -730,10 +769,33 @@ async fn main() {
                                     }
                                 }
 
-                                let name = entry_path
+                                let name_lower = entry_path
                                     .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
+                                    .map(|n| n.to_string_lossy().to_lowercase())
                                     .unwrap_or_default();
+                                if name_lower.is_empty() {
+                                    continue;
+                                }
+
+                                if meta.is_dir() {
+                                    dirs_list.push((name_lower, entry_path, meta));
+                                } else {
+                                    files_list.push((name_lower, entry_path, meta));
+                                }
+                            }
+
+                            // Sort: directories first (alphabetically), then files (alphabetically)
+                            dirs_list.sort_by(|a, b| a.0.cmp(&b.0));
+                            files_list.sort_by(|a, b| a.0.cmp(&b.0));
+
+                            // Truncate BEFORE extracting icons so large folders (Downloads, Desktop) stay instant
+                            const MAX_BROWSE_ENTRIES: usize = 120;
+                            let kept = dirs_list
+                                .into_iter()
+                                .chain(files_list.into_iter())
+                                .take(MAX_BROWSE_ENTRIES);
+
+                            for (_, entry_path, meta) in kept {
                                 let is_dir = meta.is_dir();
                                 let extension = if is_dir {
                                     String::new()
@@ -743,10 +805,27 @@ async fn main() {
                                         .map(|e| e.to_string_lossy().to_string().to_lowercase())
                                         .unwrap_or_default()
                                 };
+                                let mut name = entry_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                if extension == "lnk" && name.to_lowercase().ends_with(".lnk") {
+                                    name = name[..name.len() - 4].to_string();
+                                }
                                 let file_type = if is_dir {
                                     engine::models::FileType::Folder
-                                } else if extension == "exe" || extension == "lnk" {
+                                } else if extension == "exe" {
                                     engine::models::FileType::Application
+                                } else if extension == "lnk" {
+                                    if let Some(target) = engine::utilities::resolve_lnk(&entry_path) {
+                                        if target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+                                            engine::models::FileType::Application
+                                        } else {
+                                            engine::models::FileType::Shortcut
+                                        }
+                                    } else {
+                                        engine::models::FileType::Shortcut
+                                    }
                                 } else {
                                     engine::models::FileType::File
                                 };
@@ -765,8 +844,8 @@ async fn main() {
 
                                 let file_meta = engine::models::FileMetadata {
                                     id: None,
-                                    name: name.clone(),
-                                    extension: extension.clone(),
+                                    name,
+                                    extension,
                                     parent_folder,
                                     full_path: full_path_str,
                                     modified_date,
@@ -775,36 +854,14 @@ async fn main() {
                                 };
 
                                 let icon = engine::utilities::get_icon_cached(&file_meta);
+                                let match_type = file_type.as_str();
 
-                                let value = serde_json::json!({
+                                entries.push(serde_json::json!({
                                     "metadata": file_meta,
+                                    "score": 1.0,
+                                    "match_type": match_type,
                                     "icon_base64": icon,
-                                });
-
-                                if is_dir {
-                                    dirs_list.push((name.to_lowercase(), value));
-                                } else {
-                                    files_list.push((name.to_lowercase(), value));
-                                }
-                            }
-
-                            // Sort: directories first (alphabetically), then files (alphabetically)
-                            dirs_list.sort_by(|a, b| a.0.cmp(&b.0));
-                            files_list.sort_by(|a, b| a.0.cmp(&b.0));
-
-                            for (_, v) in dirs_list {
-                                entries.push(v);
-                                if entries.len() >= 50 {
-                                    break;
-                                }
-                            }
-                            if entries.len() < 50 {
-                                for (_, v) in files_list {
-                                    entries.push(v);
-                                    if entries.len() >= 50 {
-                                        break;
-                                    }
-                                }
+                                }));
                             }
 
                             let results_json = serde_json::to_string(&entries)
@@ -813,7 +870,7 @@ async fn main() {
                         });
                     }
                     UserEvent::BrowseFolderCompleted { results_json } => {
-                        let script = format!("setFolderContents({})", results_json);
+                        let script = format!("setFolderContents({})", sanitize_json_for_js(&results_json));
                         if let Err(e) = webview.evaluate_script(&script) {
                             error!("Failed to push folder contents to webview: {:?}", e);
                         }
@@ -839,8 +896,9 @@ async fn main() {
                     UserEvent::OpenFileLocationRequest { path } => {
                         info!("[Launch] Open file location: '{}'", path);
                         tokio::task::spawn_blocking(move || {
+                            let clean_path = path.replace('"', "");
                             let explorer_w = windows::core::HSTRING::from("explorer.exe");
-                            let args = format!("/select,\"{}\"", path);
+                            let args = format!("/select,\"{}\"", clean_path);
                             let args_w = windows::core::HSTRING::from(args.as_str());
                             unsafe {
                                 let _ = windows::Win32::UI::Shell::ShellExecuteW(
@@ -858,29 +916,18 @@ async fn main() {
                         info!("[Clipboard] Copying text ({} chars)", text.len());
                         tokio::task::spawn_blocking(move || {
                             if let Err(e) = engine::clipboard::copy_to_clipboard(&text) {
-                                warn!("Native clipboard copy failed ({}), falling back to PowerShell", e);
-                                #[cfg(target_os = "windows")]
-                                {
-                                    use std::os::windows::process::CommandExt;
-                                    const CREATE_NO_WINDOW: u32 = 0x08000000;
-                                    let _ = std::process::Command::new("powershell")
-                                        .args(["-NoProfile", "-Command", &format!("Set-Clipboard -Value '{}'", text.replace('\'', "''"))])
-                                        .creation_flags(CREATE_NO_WINDOW)
-                                        .output();
+                                // Attempt one retry in case clipboard was momentarily held open by another process
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                if let Err(e2) = engine::clipboard::copy_to_clipboard(&text) {
+                                    warn!("Native clipboard copy failed: {} (retry: {})", e, e2);
                                 }
                             }
                         });
                     }
                     UserEvent::SystemCommandRequest { command } => {
-                        info!("[System] Executing system command: '{}'", command);
+                        info!("[System] Executing safe system command: '{}'", command);
                         tokio::task::spawn_blocking(move || {
-                            #[cfg(target_os = "windows")]
-                            use std::os::windows::process::CommandExt;
-                            const CREATE_NO_WINDOW: u32 = 0x08000000;
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", &command])
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .spawn();
+                            execute_safe_system_command(&command);
                         });
                     }
                     UserEvent::ResizeRequest { height } => {
@@ -919,8 +966,13 @@ async fn main() {
                                 force_set_foreground_window(&window);
                             }
                             let _ = webview.evaluate_script("showLauncher()");
+                            let proxy_pin = event_loop_proxy.clone();
+                            let engine_pin = engine.clone();
                             tokio::task::spawn_blocking(move || {
                                 engine::clipboard::sync_system_clipboard();
+                                let pinned = engine_pin.get_pinned_search_results();
+                                let json = serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                                let _ = proxy_pin.send_event(UserEvent::PinnedResultsReady { results_json: json });
                             });
                         } else if menu_event.id == settings_item_id {
                             unsafe {
@@ -945,8 +997,17 @@ async fn main() {
                             "hotkey": current_config.hotkey,
                             "is_indexing": engine.is_indexing(),
                         }).to_string();
-                        let script = format!("if (window.setSettings) {{ window.setSettings({}, {}); }}", config_json, stats_json);
+                        let script = format!("if (window.setSettings) {{ window.setSettings({}, {}); }}", sanitize_json_for_js(&config_json), sanitize_json_for_js(&stats_json));
                         let _ = webview.evaluate_script(&script);
+
+                        // Push initial hydrated pinned items
+                        let proxy_pin = event_loop_proxy.clone();
+                        let engine_pin = engine.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let pinned = engine_pin.get_pinned_search_results();
+                            let json = serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                            let _ = proxy_pin.send_event(UserEvent::PinnedResultsReady { results_json: json });
+                        });
                     }
                     UserEvent::SaveSettingsRequest { config } => {
                         let new_cfg = *config;
@@ -974,6 +1035,15 @@ async fn main() {
                         engine.update_config(new_cfg.clone());
                         current_config = new_cfg;
                         let _ = webview.evaluate_script("if (window.onSettingsSaved) { window.onSettingsSaved(true); }");
+
+                        // 4. Refresh hydrated pinned items
+                        let proxy_pin = event_loop_proxy.clone();
+                        let engine_pin = engine.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let pinned = engine_pin.get_pinned_search_results();
+                            let json = serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                            let _ = proxy_pin.send_event(UserEvent::PinnedResultsReady { results_json: json });
+                        });
                     }
                     UserEvent::PickFolderRequest { context } => {
                         let proxy = event_loop_proxy.clone();
@@ -985,21 +1055,34 @@ async fn main() {
                     UserEvent::FolderPicked { path, context } => {
                         let path_json = serde_json::to_string(&path).unwrap_or_else(|_| "null".to_string());
                         let ctx_json = serde_json::to_string(&context).unwrap_or_else(|_| "\"\"".to_string());
-                        let script = format!("if (window.onFolderPicked) {{ window.onFolderPicked({}, {}); }}", path_json, ctx_json);
+                        let script = format!("if (window.onFolderPicked) {{ window.onFolderPicked({}, {}); }}", sanitize_json_for_js(&path_json), sanitize_json_for_js(&ctx_json));
+                        let _ = webview.evaluate_script(&script);
+                    }
+                    UserEvent::PickFileRequest { context } => {
+                        let proxy = event_loop_proxy.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let picked = pick_file_dialog();
+                            let _ = proxy.send_event(UserEvent::FilePicked { path: picked, context });
+                        });
+                    }
+                    UserEvent::FilePicked { path, context } => {
+                        let path_json = serde_json::to_string(&path).unwrap_or_else(|_| "null".to_string());
+                        let ctx_json = serde_json::to_string(&context).unwrap_or_else(|_| "\"\"".to_string());
+                        let script = format!("if (window.onFilePicked) {{ window.onFilePicked({}, {}); }}", sanitize_json_for_js(&path_json), sanitize_json_for_js(&ctx_json));
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::AddExclusionRequest { path } => {
                         let _ = engine.add_exclusion(&path);
                         current_config = engine.get_config();
                         let config_json = serde_json::to_string(&current_config).unwrap_or_else(|_| "{}".to_string());
-                        let script = format!("if (window.onConfigUpdated) {{ window.onConfigUpdated({}); }}", config_json);
+                        let script = format!("if (window.onConfigUpdated) {{ window.onConfigUpdated({}); }}", sanitize_json_for_js(&config_json));
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::RemoveExclusionRequest { path } => {
                         let _ = engine.remove_exclusion(&path);
                         current_config = engine.get_config();
                         let config_json = serde_json::to_string(&current_config).unwrap_or_else(|_| "{}".to_string());
-                        let script = format!("if (window.onConfigUpdated) {{ window.onConfigUpdated({}); }}", config_json);
+                        let script = format!("if (window.onConfigUpdated) {{ window.onConfigUpdated({}); }}", sanitize_json_for_js(&config_json));
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::ReindexRequest => {
@@ -1038,7 +1121,7 @@ async fn main() {
                     UserEvent::PreviewReady { path, thumbnail_base64 } => {
                         let path_json = serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string());
                         let thumb_json = serde_json::to_string(&thumbnail_base64).unwrap_or_else(|_| "null".to_string());
-                        let script = format!("if (window.setPreviewThumbnail) {{ window.setPreviewThumbnail({}, {}); }}", path_json, thumb_json);
+                        let script = format!("if (window.setPreviewThumbnail) {{ window.setPreviewThumbnail({}, {}); }}", sanitize_json_for_js(&path_json), sanitize_json_for_js(&thumb_json));
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::MovePathsRequest { sources, destination } => {
@@ -1063,7 +1146,7 @@ async fn main() {
                             None => (format!("Successfully moved {} item(s)!", moved_count), true),
                         };
                         let msg_json = serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".to_string());
-                        let script = format!("if (window.showToast) {{ window.showToast({}, {}); }}", msg_json, success);
+                        let script = format!("if (window.showToast) {{ window.showToast({}, {}); }}", sanitize_json_for_js(&msg_json), success);
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::KillProcessRequest { pid, name } => {
@@ -1079,7 +1162,7 @@ async fn main() {
                     }
                     UserEvent::ProcessKilled { success, message } => {
                         let msg_json = serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".to_string());
-                        let script = format!("if (window.showToast) {{ window.showToast({}, {}); }}", msg_json, success);
+                        let script = format!("if (window.showToast) {{ window.showToast({}, {}); }}", sanitize_json_for_js(&msg_json), success);
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::GetMediaStateRequest => {
@@ -1099,7 +1182,7 @@ async fn main() {
                         });
                     }
                     UserEvent::MediaStateReady { state_json } => {
-                        let script = format!("if (window.setMediaState) {{ window.setMediaState({}); }}", state_json);
+                        let script = format!("if (window.setMediaState) {{ window.setMediaState({}); }}", sanitize_json_for_js(&state_json));
                         let _ = webview.evaluate_script(&script);
                     }
                     UserEvent::ExecuteSettingRequest { action } => {
@@ -1116,6 +1199,57 @@ async fn main() {
                                 }
                             }
                         });
+                    }
+                    UserEvent::GetPinnedResultsRequest => {
+                        let proxy = event_loop_proxy.clone();
+                        let engine_c = engine.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let pinned = engine_c.get_pinned_search_results();
+                            let results_json = serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                            let _ = proxy.send_event(UserEvent::PinnedResultsReady { results_json });
+                        });
+                    }
+                    UserEvent::PinnedResultsReady { results_json } => {
+                        let script = format!("if (window.setPinnedResults) {{ window.setPinnedResults({}); }}", sanitize_json_for_js(&results_json));
+                        let _ = webview.evaluate_script(&script);
+                    }
+                    UserEvent::TogglePinRequest { item } => {
+                        let proxy = event_loop_proxy.clone();
+                        let engine_c = engine.clone();
+                        let item_name = item.name.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (is_pinned, updated_cfg) = engine_c.toggle_pin(item);
+                            let config_json = serde_json::to_string(&updated_cfg).unwrap_or_else(|_| "{}".to_string());
+                            let pinned = engine_c.get_pinned_search_results();
+                            let pinned_results_json = serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                            let _ = proxy.send_event(UserEvent::TogglePinCompleted {
+                                is_pinned,
+                                item_name,
+                                config_json,
+                                pinned_results_json,
+                            });
+                        });
+                    }
+                    UserEvent::TogglePinCompleted {
+                        is_pinned,
+                        item_name,
+                        config_json,
+                        pinned_results_json,
+                    } => {
+                        current_config = engine.get_config();
+                        let msg = if is_pinned {
+                            format!("Pinned \"{}\" to Home", item_name)
+                        } else {
+                            format!("Unpinned \"{}\"", item_name)
+                        };
+                        let msg_json = serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".to_string());
+                        let script = format!(
+                            "if (window.onConfigUpdated) {{ window.onConfigUpdated({}); }} if (window.setPinnedResults) {{ window.setPinnedResults({}); }} if (window.showToast) {{ window.showToast({}, true, false); }}",
+                            sanitize_json_for_js(&config_json),
+                            sanitize_json_for_js(&pinned_results_json),
+                            sanitize_json_for_js(&msg_json),
+                        );
+                        let _ = webview.evaluate_script(&script);
                     }
                 }
             }
@@ -1182,16 +1316,42 @@ fn launch_file(path: &str) {
     }
 }
 
-/// Encodes query spaces and triggers search in the configured default browser engine
+/// Escapes JavaScript line-terminating characters (\u2028 and \u2029) inside JSON strings
+/// so they do not cause SyntaxError when evaluated as part of a JS expression in WebView.
+fn sanitize_json_for_js(json: &str) -> String {
+    json.replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Percent-encodes query string characters for use in browser search URLs.
+fn url_encode_query(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(b as char);
+            }
+            b' ' => encoded.push('+'),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(encoded, "%{:02X}", b);
+            }
+        }
+    }
+    encoded
+}
+
+/// Encodes query parameters safely and triggers search in the configured default browser engine
 fn launch_url_with_engine(query: &str, engine_name: &str) {
-    if query.trim().is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return;
     }
-    if query.starts_with("http://") || query.starts_with("https://") {
-        launch_file(query);
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        launch_file(trimmed);
         return;
     }
-    let encoded = query.replace(' ', "+");
+    let encoded = url_encode_query(trimmed);
     let url = match engine_name.to_lowercase().as_str() {
         "duckduckgo" | "ddg" => format!("https://duckduckgo.com/?q={}", encoded),
         "bing" => format!("https://www.bing.com/search?q={}", encoded),
@@ -1200,6 +1360,98 @@ fn launch_url_with_engine(query: &str, engine_name: &str) {
         _ => format!("https://www.google.com/search?q={}", encoded),
     };
     launch_file(&url);
+}
+
+/// Securely executes only recognized, strictly whitelisted Windows system commands
+/// without invoking cmd.exe or arbitrary shell interpreters.
+fn execute_safe_system_command(command: &str) {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() {
+            return;
+        }
+
+        let cmd_name = tokens[0].to_lowercase();
+        if cmd_name == "shutdown" || cmd_name == "shutdown.exe" {
+            // Whitelist allowed flags: /s, /r, /l, /a, /f, /t <seconds>
+            let mut safe_args: Vec<String> = Vec::new();
+            let mut i = 1;
+            let mut valid = true;
+            while i < tokens.len() {
+                let token = tokens[i];
+                let token_lower = token.to_lowercase();
+                if token_lower == "/s" || token_lower == "/r" || token_lower == "/l" || token_lower == "/a" || token_lower == "/f" {
+                    safe_args.push(token_lower);
+                    i += 1;
+                } else if token_lower == "/t" {
+                    safe_args.push("/t".to_string());
+                    i += 1;
+                    if i < tokens.len() {
+                        let sec_str = tokens[i];
+                        if let Ok(sec) = sec_str.parse::<u32>() {
+                            safe_args.push(sec.to_string());
+                            i += 1;
+                        } else {
+                            warn!("Invalid /t value for shutdown: {}", sec_str);
+                            valid = false;
+                            break;
+                        }
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                } else {
+                    warn!("Disallowed shutdown flag: {}", token);
+                    valid = false;
+                    break;
+                }
+            }
+
+            if valid {
+                info!("[System] Spawning safe shutdown command: {:?}", safe_args);
+                let _ = std::process::Command::new("shutdown.exe")
+                    .args(&safe_args)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            } else {
+                warn!("Blocked unsafe shutdown command: {}", command);
+            }
+            return;
+        }
+
+        if trimmed.eq_ignore_ascii_case("rundll32.exe user32.dll,LockWorkStation")
+            || trimmed.eq_ignore_ascii_case("lockworkstation")
+        {
+            info!("[System] Executing LockWorkStation");
+            let _ = std::process::Command::new("rundll32.exe")
+                .args(["user32.dll,LockWorkStation"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            return;
+        }
+
+        if trimmed.eq_ignore_ascii_case("rundll32.exe powrprof.dll,SetSuspendState 0,1,0")
+            || trimmed.eq_ignore_ascii_case("setsuspendstate")
+        {
+            info!("[System] Executing SetSuspendState");
+            let _ = std::process::Command::new("rundll32.exe")
+                .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            return;
+        }
+
+        warn!("Rejected unsupported system command: {}", command);
+    }
 }
 
 /// Run startup self-validation diagnostics and search engine checks
@@ -1396,8 +1648,36 @@ fn pick_folder_dialog() -> Option<String> {
     None
 }
 
+#[cfg(target_os = "windows")]
+fn pick_file_dialog() -> Option<String> {
+    use windows::Win32::UI::Shell::{IFileOpenDialog, FileOpenDialog, FOS_FILEMUSTEXIST, FOS_NODEREFERENCELINKS, SIGDN_FILESYSPATH};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog = match CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) {
+            Ok(d) => d,
+            Err(_) => return None,
+        };
+        let _ = dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS);
+        if dialog.Show(windows::Win32::Foundation::HWND(std::ptr::null_mut())).is_ok() {
+            if let Ok(item) = dialog.GetResult() {
+                if let Ok(display_name) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    return Some(display_name.to_string().unwrap_or_default());
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(not(target_os = "windows"))]
 fn pick_folder_dialog() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_file_dialog() -> Option<String> {
     None
 }
 

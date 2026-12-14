@@ -43,6 +43,8 @@ impl FileWatcher {
                             EventKind::Create(_) | EventKind::Modify(_) => {
                                 if exists {
                                     let _ = raw_tx.send((path, false));
+                                } else {
+                                    let _ = raw_tx.send((path, true));
                                 }
                             }
                             EventKind::Remove(_) => {
