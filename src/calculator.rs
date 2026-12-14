@@ -61,12 +61,16 @@ fn format_number(val: f64) -> String {
     if !val.is_finite() {
         return String::new();
     }
-    // Avoid "-0"
-    let val = if val.abs() < 1e-12 { 0.0 } else { val };
+    // Avoid "-0" and floating-point cancellation noise
+    let val = if val.abs() < 1e-15 { 0.0 } else { val };
 
-    if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
+    if val == 0.0 {
+        "0".to_string()
+    } else if val.abs() < 1e-5 {
+        format!("{:.6e}", val)
+    } else if (val - val.round()).abs() < 1e-9 && val.abs() < 1e15 {
         format!("{}", val.round() as i64)
-    } else if val.abs() >= 1e12 || (val.abs() > 0.0 && val.abs() < 1e-5) {
+    } else if val.abs() >= 1e12 {
         format!("{:.6e}", val)
     } else {
         // Format up to 8 decimal places and strip trailing zeros
@@ -278,9 +282,12 @@ fn try_base_conversion(q: &str) -> Option<CalcOutput> {
                 val_str.parse::<i64>().ok()?
             };
 
+            let sign = if parsed_int < 0 { "-" } else { "" };
+            let mag = parsed_int.unsigned_abs();
+
             match target_base {
                 "hex" | "hexadecimal" => {
-                    let hex_out = format!("0x{:X}", parsed_int);
+                    let hex_out = format!("{}0x{:X}", sign, mag);
                     return Some(CalcOutput {
                         display_title: format!("= {}", hex_out),
                         subtitle: format!("{} in hexadecimal", parsed_int),
@@ -289,7 +296,7 @@ fn try_base_conversion(q: &str) -> Option<CalcOutput> {
                     });
                 }
                 "bin" | "binary" => {
-                    let bin_out = format!("0b{:b}", parsed_int);
+                    let bin_out = format!("{}0b{:b}", sign, mag);
                     return Some(CalcOutput {
                         display_title: format!("= {}", bin_out),
                         subtitle: format!("{} in binary", parsed_int),
@@ -298,7 +305,7 @@ fn try_base_conversion(q: &str) -> Option<CalcOutput> {
                     });
                 }
                 "oct" | "octal" => {
-                    let oct_out = format!("0o{:o}", parsed_int);
+                    let oct_out = format!("{}0o{:o}", sign, mag);
                     return Some(CalcOutput {
                         display_title: format!("= {}", oct_out),
                         subtitle: format!("{} in octal", parsed_int),
@@ -717,10 +724,19 @@ fn split_value_and_unit(s: &str) -> Option<(f64, &str)> {
         }
     }
 
-    // 3. Fallback: attached unit suffix with no space (e.g. "32f", "100°C", "(10+5)km")
-    let mut unit_start = s.len();
-    for (idx, ch) in s.char_indices().rev() {
-        if ch.is_ascii_alphabetic() || matches!(ch, '°' | '"' | '\'' | '/' | '²') {
+    // 3. Fallback: attached unit suffix with no space (e.g. "32f", "100°C", "(10+5)km", "100m2")
+    let mut scan_end = s.len();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[bytes.len() - 1], b'2' | b'3')
+        && bytes[bytes.len() - 2].is_ascii_alphabetic()
+    {
+        scan_end = bytes.len() - 1;
+    }
+
+    let mut unit_start = scan_end;
+    for (idx, ch) in s[..scan_end].char_indices().rev() {
+        if ch.is_ascii_alphabetic() || matches!(ch, '°' | '"' | '\'' | '/' | '²' | '³') {
             unit_start = idx;
         } else {
             break;
@@ -743,17 +759,26 @@ fn split_value_and_unit(s: &str) -> Option<(f64, &str)> {
 
 fn try_unit_conversion(q: &str) -> Option<CalcOutput> {
     let lower = q.to_lowercase();
-    for sep in [" in ", " to ", " as ", " -> "] {
-        if let Some(idx) = lower.find(sep) {
+    for sep in [" to ", " -> ", " as ", " in "] {
+        let mut search_from = 0;
+        while let Some(rel_idx) = lower[search_from..].find(sep) {
+            let idx = search_from + rel_idx;
+            search_from = idx + 1;
             let left = &lower[..idx];
             let right = lower[idx + sep.len()..].trim();
 
-            let (val, from_unit_str) = split_value_and_unit(left)?;
-            let from_unit = lookup_unit(from_unit_str)?;
-            let to_unit = lookup_unit(right)?;
+            let Some((val, from_unit_str)) = split_value_and_unit(left) else {
+                continue;
+            };
+            let Some(from_unit) = lookup_unit(from_unit_str) else {
+                continue;
+            };
+            let Some(to_unit) = lookup_unit(right) else {
+                continue;
+            };
 
             if from_unit.category != to_unit.category {
-                return None;
+                continue;
             }
 
             let converted = if from_unit.category == UnitCategory::Temperature {
@@ -883,20 +908,58 @@ fn tokenize(input: &str) -> Option<Vec<Token>> {
                 } else {
                     let mut num_str = String::new();
                     let mut dot_count = 0;
-                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == ',' || chars[i] == '_') {
-                        if chars[i] == '.' {
+                    while i < chars.len() {
+                        let ch = chars[i];
+                        if ch.is_ascii_digit() {
+                            num_str.push(ch);
+                            i += 1;
+                        } else if ch == '.' {
                             dot_count += 1;
                             if dot_count > 1 {
                                 return None;
                             }
                             num_str.push('.');
-                        } else if chars[i].is_ascii_digit() {
-                            num_str.push(chars[i]);
+                            i += 1;
+                        } else if ch == '_' {
+                            i += 1;
+                        } else if ch == ',' {
+                            // Only accept commas as valid thousands separators before any decimal point
+                            if dot_count > 0
+                                || num_str.is_empty()
+                                || i + 3 >= chars.len()
+                                || !chars[i + 1].is_ascii_digit()
+                                || !chars[i + 2].is_ascii_digit()
+                                || !chars[i + 3].is_ascii_digit()
+                                || (i + 4 < chars.len() && chars[i + 4].is_ascii_digit())
+                            {
+                                return None;
+                            }
+                            i += 1;
+                        } else {
+                            break;
                         }
-                        i += 1;
                     }
                     if num_str.is_empty() || num_str == "." {
                         return None;
+                    }
+                    // Parse optional scientific notation exponent (e.g. 1e5, 1e+5, 2.5e-3)
+                    if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                        let mut exp_idx = i + 1;
+                        if exp_idx < chars.len() && (chars[exp_idx] == '+' || chars[exp_idx] == '-') {
+                            exp_idx += 1;
+                        }
+                        if exp_idx < chars.len() && chars[exp_idx].is_ascii_digit() {
+                            num_str.push('e');
+                            i += 1;
+                            if chars[i] == '+' || chars[i] == '-' {
+                                num_str.push(chars[i]);
+                                i += 1;
+                            }
+                            while i < chars.len() && chars[i].is_ascii_digit() {
+                                num_str.push(chars[i]);
+                                i += 1;
+                            }
+                        }
                     }
                     let val = num_str.parse::<f64>().ok()?;
                     tokens.push(Token::Number(val));
@@ -990,18 +1053,18 @@ impl Parser {
         Some(val)
     }
 
-    // term -> power (( '*' | '/' | '%' ) power)*
+    // term -> unary (( '*' | '/' | '%' ) unary)*
     fn parse_term(&mut self) -> Option<f64> {
-        let mut val = self.parse_power()?;
+        let mut val = self.parse_unary()?;
         while let Some(tok) = self.peek() {
             match tok {
                 Token::Star => {
                     self.next();
-                    val *= self.parse_power()?;
+                    val *= self.parse_unary()?;
                 }
                 Token::Slash => {
                     self.next();
-                    let denom = self.parse_power()?;
+                    let denom = self.parse_unary()?;
                     if denom == 0.0 {
                         return None;
                     }
@@ -1009,7 +1072,7 @@ impl Parser {
                 }
                 Token::Percent => {
                     self.next();
-                    let denom = self.parse_power()?;
+                    let denom = self.parse_unary()?;
                     if denom == 0.0 {
                         return None;
                     }
@@ -1021,19 +1084,7 @@ impl Parser {
         Some(val)
     }
 
-    // power -> unary ( '^' power )?  (right-associative)
-    fn parse_power(&mut self) -> Option<f64> {
-        let base = self.parse_unary()?;
-        if matches!(self.peek(), Some(Token::Caret)) {
-            self.next();
-            let exp = self.parse_power()?;
-            Some(base.powf(exp))
-        } else {
-            Some(base)
-        }
-    }
-
-    // unary -> ('+' | '-') unary | primary
+    // unary -> ('+' | '-') unary | power
     fn parse_unary(&mut self) -> Option<f64> {
         match self.peek() {
             Some(Token::Plus) => {
@@ -1044,7 +1095,19 @@ impl Parser {
                 self.next();
                 Some(-self.parse_unary()?)
             }
-            _ => self.parse_primary(),
+            _ => self.parse_power(),
+        }
+    }
+
+    // power -> primary ( '^' unary )?  (right-associative; -2^2 == -(2^2) == -4)
+    fn parse_power(&mut self) -> Option<f64> {
+        let base = self.parse_primary()?;
+        if matches!(self.peek(), Some(Token::Caret)) {
+            self.next();
+            let exp = self.parse_unary()?;
+            Some(base.powf(exp))
+        } else {
+            Some(base)
         }
     }
 
@@ -1146,12 +1209,21 @@ fn try_math_expression(q: &str, has_equals_prefix: bool) -> Option<CalcOutput> {
         )
     });
 
-    if !has_equals_prefix && !has_op_or_func {
+    let is_sci_literal = tokens.len() == 1
+        && matches!(tokens[0], Token::Number(_))
+        && (q.contains('e') || q.contains('E'));
+
+    if !has_equals_prefix && !has_op_or_func && !is_sci_literal {
         return None;
     }
 
-    // Reject single negative number like "-42" unless prefixed with '='
-    if !has_equals_prefix && tokens.len() <= 2 && matches!(tokens[0], Token::Minus | Token::Plus) && matches!(tokens.get(1), Some(Token::Number(_))) {
+    // Reject single negative number like "-42" unless prefixed with '=' or scientific notation
+    if !has_equals_prefix
+        && tokens.len() == 2
+        && matches!(tokens[0], Token::Minus | Token::Plus)
+        && matches!(tokens[1], Token::Number(_))
+        && !(q.contains('e') || q.contains('E'))
+    {
         return None;
     }
 
@@ -1295,5 +1367,36 @@ mod tests {
         // Multi-byte Unicode characters whose lowercase expands byte length must never panic
         assert!(evaluate_raw("İ to İ").is_none());
         assert!(evaluate_raw("İ in km").is_none());
+        assert!(evaluate_raw("1,2").is_none());
+    }
+
+    #[test]
+    fn test_calculator_edge_cases() {
+        // Inch conversions with "in" source unit
+        let inch_cm = evaluate_raw("100 in to cm").unwrap();
+        assert_eq!(inch_cm.copy_value, "254");
+        let inch_ft = evaluate_raw("12 in -> ft").unwrap();
+        assert_eq!(inch_ft.copy_value, "1");
+        let inch_in_cm = evaluate_raw("10 in in cm").unwrap();
+        assert_eq!(inch_in_cm.copy_value, "25.4");
+
+        // Attached squared area units
+        let area = evaluate_raw("100m2 to sqft").unwrap();
+        assert!(area.copy_value.starts_with("1076.39"));
+
+        // Scientific notation
+        assert_eq!(evaluate_raw("1e+5").unwrap().copy_value, "100000");
+        assert_eq!(evaluate_raw("1e5").unwrap().copy_value, "100000");
+        assert_eq!(evaluate_raw("2.5e-3").unwrap().copy_value, "0.0025");
+        assert_eq!(evaluate_raw("1e-13").unwrap().copy_value, "1.000000e-13");
+
+        // Exponent precedence with unary minus
+        assert_eq!(evaluate_raw("-2^2").unwrap().copy_value, "-4");
+        assert_eq!(evaluate_raw("(-2)^2").unwrap().copy_value, "4");
+        assert_eq!(evaluate_raw("2^-3").unwrap().copy_value, "0.125");
+
+        // Negative base conversions
+        assert_eq!(evaluate_raw("-255 in hex").unwrap().copy_value, "-0xFF");
+        assert_eq!(evaluate_raw("-42 in binary").unwrap().copy_value, "-0b101010");
     }
 }

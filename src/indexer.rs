@@ -75,9 +75,23 @@ impl Indexer {
 
     /// Scans directories, updates new/modified files in SQLite, and cleans up deleted files.
     pub fn index_paths(&self, paths: &[String]) -> Result<usize, String> {
+        self.index_paths_inner(paths, false)
+    }
+
+    /// Scans directories and forces a fresh UWP / Microsoft Store app sync.
+    pub fn index_paths_with_uwp_refresh(&self, paths: &[String]) -> Result<usize, String> {
+        self.index_paths_inner(paths, true)
+    }
+
+    fn index_paths_inner(&self, paths: &[String], force_refresh_uwp: bool) -> Result<usize, String> {
         info!("Starting indexing process...");
         let mut total_indexed = 0;
         let mut seen_paths = HashSet::new();
+        let expanded_roots: Vec<String> = paths
+            .iter()
+            .map(|raw| expand_env_vars(raw).trim_end_matches(|c| c == '\\' || c == '/').to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
 
         for raw_path in paths {
             let expanded = expand_env_vars(raw_path);
@@ -89,7 +103,7 @@ impl Indexer {
 
             info!("Scanning path: {:?}", path);
             let mut batch = Vec::new();
-            
+
             // Walk dir with filter_entry pruning to avoid descending into ignored subtrees
             let walker = WalkDir::new(path)
                 .follow_links(false)
@@ -100,7 +114,6 @@ impl Indexer {
                 let entry = match entry {
                     Ok(e) => e,
                     Err(err) => {
-                        // Skip entries we can't access
                         warn!("Error walking entry: {:?}", err);
                         continue;
                     }
@@ -113,7 +126,6 @@ impl Indexer {
                 let file_type_raw = entry.file_type();
                 let is_dir = file_type_raw.is_dir();
 
-                // Read metadata for timestamps and size
                 let metadata = match entry.metadata() {
                     Ok(m) => m,
                     Err(e) => {
@@ -121,7 +133,7 @@ impl Indexer {
                         continue;
                     }
                 };
-                
+
                 let extension = if is_dir {
                     String::new()
                 } else {
@@ -140,8 +152,11 @@ impl Indexer {
                     continue;
                 }
 
-                if extension == "lnk" && name.to_lowercase().ends_with(".lnk") {
-                    name = name[..name.len() - 4].to_string();
+                if extension == "lnk"
+                    && name.len() >= 4
+                    && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lnk")
+                {
+                    name.truncate(name.len() - 4);
                 }
 
                 let parent_folder = file_path
@@ -158,15 +173,13 @@ impl Indexer {
 
                 let size = if is_dir { 0 } else { metadata.len() as i64 };
 
-                // Determine file type
                 let file_type = if is_dir {
                     FileType::Folder
                 } else if extension == "exe" {
                     FileType::Application
                 } else if extension == "lnk" {
-                    // Check if shortcut target is exe
                     if let Some(target) = resolve_lnk(file_path) {
-                        if target.extension().map_or(false, |ext| ext == "exe") {
+                        if target.extension().map_or(false, |ext| ext.to_string_lossy().eq_ignore_ascii_case("exe")) {
                             FileType::Application
                         } else {
                             FileType::Shortcut
@@ -178,7 +191,6 @@ impl Indexer {
                     FileType::File
                 };
 
-                // Add to batch
                 batch.push(FileMetadata {
                     id: None,
                     name,
@@ -190,7 +202,6 @@ impl Indexer {
                     file_type,
                 });
 
-                // Write in batches of 1000
                 if batch.len() >= 1000 {
                     total_indexed += batch.len();
                     if let Err(e) = self.storage.save_files(&batch) {
@@ -201,7 +212,6 @@ impl Indexer {
                 }
             }
 
-            // Save remaining batch
             if !batch.is_empty() {
                 total_indexed += batch.len();
                 if let Err(e) = self.storage.save_files(&batch) {
@@ -217,21 +227,24 @@ impl Indexer {
             let mut stale_paths = Vec::new();
             for db_file in &db_files {
                 if db_file.full_path.starts_with("shell:") {
-                    continue; // UWP cleanup handled below
+                    continue;
+                }
+                if seen_paths.contains(&db_file.full_path) {
+                    continue;
                 }
 
                 let p = Path::new(&db_file.full_path);
-                let belongs_to_scanned_dir = paths.iter().any(|raw| {
-                    let expanded = expand_env_vars(raw);
-                    db_file.full_path.starts_with(&expanded)
+                let db_path_lower = db_file.full_path.replace('/', "\\").to_lowercase();
+                let belongs_to_scanned_dir = expanded_roots.iter().any(|root| {
+                    db_path_lower == *root
+                        || (db_path_lower.starts_with(root)
+                            && db_path_lower.as_bytes().get(root.len()) == Some(&b'\\'))
                 });
 
                 let should_delete = if !p.exists() || self.should_exclude(p) {
                     true
-                } else if belongs_to_scanned_dir && !seen_paths.contains(&db_file.full_path) {
-                    true
                 } else {
-                    false
+                    belongs_to_scanned_dir
                 };
 
                 if should_delete {
@@ -249,24 +262,28 @@ impl Indexer {
                 }
             }
 
-            // Check if UWP apps are already cached in database
+            let stale_set: HashSet<&str> = stale_paths.iter().map(|s| s.as_str()).collect();
             let has_uwp = db_files.iter().any(|f| f.full_path.starts_with("shell:AppsFolder"));
-            if !has_uwp {
-                // Discover, deduplicate, and clean-resync UWP / Microsoft Store apps
+            if force_refresh_uwp || !has_uwp {
                 match Self::discover_uwp_apps() {
                     Ok(uwp_apps) => {
                         let existing_app_names: HashSet<String> = db_files
                             .iter()
-                            .filter(|f| (f.file_type == FileType::Application || f.file_type == FileType::Shortcut) && !f.full_path.starts_with("shell:"))
+                            .filter(|f| {
+                                !stale_set.contains(f.full_path.as_str())
+                                    && (f.file_type == FileType::Application || f.file_type == FileType::Shortcut)
+                                    && !f.full_path.starts_with("shell:")
+                            })
                             .map(|f| f.name.to_lowercase().trim().to_string())
                             .collect();
 
+                        let mut skipped_count = 0usize;
                         let deduplicated: Vec<FileMetadata> = uwp_apps
                             .into_iter()
                             .filter(|app| {
                                 let name_lower = app.name.to_lowercase().trim().to_string();
                                 if existing_app_names.contains(&name_lower) {
-                                    info!("Skipping duplicate UWP app '{}' (already found via filesystem)", app.name);
+                                    skipped_count += 1;
                                     false
                                 } else {
                                     true
@@ -282,7 +299,7 @@ impl Indexer {
                                 warn!("Failed to save UWP apps to DB: {:?}", e);
                             } else {
                                 total_indexed += uwp_count;
-                                info!("Discovered and indexed {} UWP/Store apps ({} duplicates skipped).", uwp_count, existing_app_names.len());
+                                info!("Discovered and indexed {} UWP/Store apps ({} duplicates skipped).", uwp_count, skipped_count);
                             }
                         }
                     }
@@ -301,13 +318,20 @@ impl Indexer {
 
     /// Discover UWP / Microsoft Store apps via PowerShell Get-StartApps
     fn discover_uwp_apps() -> Result<Vec<FileMetadata>, String> {
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json",
+        ]);
         #[cfg(target_os = "windows")]
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json"])
-            .creation_flags(CREATE_NO_WINDOW)
+        let output = cmd
             .output()
             .map_err(|e| format!("Failed to run PowerShell: {}", e))?;
 

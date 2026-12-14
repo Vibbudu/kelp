@@ -36,6 +36,7 @@ impl FileLogger {
             if let Ok(meta) = fs::metadata(&filepath) {
                 if meta.len() > 5 * 1024 * 1024 {
                     let backup = self.log_dir.join(format!("{}.bak", filename));
+                    let _ = fs::remove_file(&backup);
                     let _ = fs::rename(&filepath, &backup);
                 }
             }
@@ -68,7 +69,7 @@ impl Subscriber for FileLogger {
         let metadata = event.metadata();
         let level = metadata.level();
         let target = metadata.target();
-        
+
         let mut msg_visitor = StringVisitor::new();
         event.record(&mut msg_visitor);
         let message = msg_visitor.result;
@@ -127,7 +128,7 @@ impl tracing::field::Visit for StringVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             self.result = format!("{:?}", value);
-            if self.result.starts_with('"') && self.result.ends_with('"') {
+            if self.result.len() >= 2 && self.result.starts_with('"') && self.result.ends_with('"') {
                 self.result = self.result[1..self.result.len() - 1].to_string();
             }
         }

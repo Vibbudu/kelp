@@ -73,6 +73,10 @@ impl ResultCache {
 
         // If the entry already exists, update it and move to back of eviction queue
         if inner.exact_results.contains_key(&query_lower) {
+            if let Some(pos) = inner.order.iter().position(|k| k == &query_lower) {
+                inner.order.remove(pos);
+            }
+            inner.order.push(query_lower.clone());
             inner.exact_results.insert(query_lower.clone(), results);
             inner.subset_files.insert(query_lower, files);
             return;
@@ -111,11 +115,6 @@ impl ResultCache {
 
     /// Finds the longest cached query prefix that matches the current query,
     /// returning the subset of matching files to dramatically reduce search space.
-    ///
-    /// Example:
-    /// - Current query: "hel"
-    /// - Cached queries: "h", "he"
-    /// - Matches "he" and returns the subset files matched by "he".
     pub fn get_longest_prefix_subset(&self, query: &str) -> Option<(String, Vec<FileMetadata>)> {
         let query_lower = query.trim().to_lowercase();
         if query_lower.is_empty() {
@@ -130,10 +129,18 @@ impl ResultCache {
             }
         };
         let parsed_query = crate::query_parser::parse_query(&query_lower);
+        let query_term_chars = parsed_query.term_string.chars().count();
+        let query_typo_tier = typo_tier(query_term_chars);
+
         let mut best_prefix = String::new();
         let mut best_files = None;
 
         for (cached_query, files) in inner.subset_files.iter() {
+            // Empty cached subsets cannot prune longer queries because typo matching may recover matches
+            if files.is_empty() {
+                continue;
+            }
+
             // Extension & semantic filter check: do not use cached subset if filters differ
             let parsed_cached = crate::query_parser::parse_query(cached_query);
             if parsed_query.extension_filter != parsed_cached.extension_filter
@@ -142,17 +149,34 @@ impl ResultCache {
                 continue;
             }
 
+            // Typo distance widens at lengths 3 and 6, so do not reuse a subset from a stricter tier
+            let cached_typo_tier = typo_tier(parsed_cached.term_string.chars().count());
+            if cached_typo_tier != query_typo_tier {
+                continue;
+            }
+
             // Check if cached query is a proper prefix and longer than our best match so far
-            if query_lower.starts_with(cached_query) && cached_query.len() > best_prefix.len() {
-                // Avoid using the query itself (as that would be an exact hit handled elsewhere)
-                if cached_query.len() < query_lower.len() {
-                    best_prefix = cached_query.clone();
-                    best_files = Some(files.clone());
-                }
+            if query_lower.starts_with(cached_query)
+                && cached_query.len() < query_lower.len()
+                && cached_query.len() > best_prefix.len()
+            {
+                best_prefix = cached_query.clone();
+                best_files = Some(files.clone());
             }
         }
 
         best_files.map(|files| (best_prefix, files))
+    }
+}
+
+#[inline]
+fn typo_tier(char_len: usize) -> u8 {
+    if char_len < 3 {
+        0
+    } else if char_len <= 5 {
+        1
+    } else {
+        2
     }
 }
 

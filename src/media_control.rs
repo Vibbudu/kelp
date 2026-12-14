@@ -33,9 +33,11 @@ impl Default for MediaState {
 mod win {
     use super::MediaState;
     use tracing::{debug, warn};
+    use std::sync::{Mutex, OnceLock};
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionMediaProperties,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
     use windows::Storage::Streams::DataReader;
@@ -43,6 +45,8 @@ mod win {
         keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
         VK_MEDIA_PREV_TRACK,
     };
+
+    static ARTWORK_CACHE: OnceLock<Mutex<Option<(String, Option<String>)>>> = OnceLock::new();
 
     fn format_source_app(raw_id: &str) -> String {
         let lower = raw_id.to_lowercase();
@@ -73,10 +77,40 @@ mod win {
         }
     }
 
+    fn resolve_active_session(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Option<GlobalSystemMediaTransportControlsSession> {
+        if let Ok(s) = manager.GetCurrentSession() {
+            return Some(s);
+        }
+
+        let sessions = manager.GetSessions().ok()?;
+        let count = sessions.Size().ok()?;
+        if count == 0 {
+            return None;
+        }
+
+        let mut found = None;
+        for i in 0..count {
+            if let Ok(s) = sessions.GetAt(i) {
+                if let Ok(info) = s.GetPlaybackInfo() {
+                    if let Ok(status) = info.PlaybackStatus() {
+                        if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
+                            return Some(s);
+                        }
+                    }
+                }
+                if found.is_none() {
+                    found = Some(s);
+                }
+            }
+        }
+        found
+    }
+
     fn extract_thumbnail_base64(
-        session: &GlobalSystemMediaTransportControlsSession,
+        media_props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
     ) -> Option<String> {
-        let media_props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
         let thumb_ref = media_props.Thumbnail().ok()?;
         let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
         let size = stream.Size().ok()? as usize;
@@ -98,36 +132,7 @@ mod win {
             .get()
             .ok()?;
 
-        // 1. Try current active session first
-        let session = if let Ok(s) = manager.GetCurrentSession() {
-            s
-        } else {
-            // 2. Fallback to iterating sessions
-            let sessions = manager.GetSessions().ok()?;
-            let count = sessions.Size().ok()?;
-            if count == 0 {
-                return None;
-            }
-
-            // Find first playing session, or first valid session
-            let mut found = None;
-            for i in 0..count {
-                if let Ok(s) = sessions.GetAt(i) {
-                    if let Ok(info) = s.GetPlaybackInfo() {
-                        if let Ok(status) = info.PlaybackStatus() {
-                            if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
-                                found = Some(s);
-                                break;
-                            }
-                        }
-                    }
-                    if found.is_none() {
-                        found = Some(s);
-                    }
-                }
-            }
-            found?
-        };
+        let session = resolve_active_session(&manager)?;
 
         let media_props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
         let title = media_props.Title().unwrap_or_default().to_string();
@@ -161,7 +166,32 @@ mod win {
             .to_string();
         let source_app = format_source_app(&raw_app_id);
 
-        let thumbnail_base64 = extract_thumbnail_base64(&session);
+        // Cache artwork by track metadata so 1.8s polling doesn't re-read and re-encode unchanged covers
+        let track_key = format!("{}|{}|{}|{}", source_app, title, artist, album);
+        let cache = ARTWORK_CACHE.get_or_init(|| Mutex::new(None));
+        let cached_thumb = {
+            let guard = match cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            match guard.as_ref() {
+                Some((key, thumb)) if *key == track_key => Some(thumb.clone()),
+                _ => None,
+            }
+        };
+
+        let thumbnail_base64 = match cached_thumb {
+            Some(thumb) => thumb,
+            None => {
+                let extracted = extract_thumbnail_base64(&media_props);
+                let mut guard = match cache.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                *guard = Some((track_key, extracted.clone()));
+                extracted
+            }
+        };
 
         Some(MediaState {
             is_active: true,
@@ -184,7 +214,7 @@ mod win {
         let mut executed_via_api = false;
 
         if let Some(manager) = manager_res {
-            if let Ok(session) = manager.GetCurrentSession() {
+            if let Some(session) = resolve_active_session(&manager) {
                 match action {
                     "play" => {
                         executed_via_api = session.TryPlayAsync().ok().and_then(|op| op.get().ok()).unwrap_or(false);
