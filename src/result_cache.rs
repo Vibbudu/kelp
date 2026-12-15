@@ -41,6 +41,11 @@ impl ResultCache {
             Err(poisoned) => poisoned.into_inner().order.len(),
         }
     }
+
+    /// Returns true when the cache contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl Default for ResultCache {
