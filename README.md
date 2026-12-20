@@ -110,3 +110,9 @@ cargo build --release
 
 Kelp is released under the [MIT License](LICENSE).
 The bundled **Inter** font (`assets/fonts/Inter-Variable.woff2`) is licensed under the SIL Open Font License 1.1.
+
+### Built-in Calculator Examples
+
+- `25% of 200`
+- `100 c to f`
+- `0xff in dec`
