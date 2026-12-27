@@ -1465,4 +1465,10 @@ mod tests {
         let res = evaluate_raw("1024 mb to gb").unwrap();
         assert_eq!(res.copy_value, "1");
     }
+
+    #[test]
+    fn test_parenthesized_precedence() {
+        let res = evaluate_raw("(2 + 3) * 4").unwrap();
+        assert_eq!(res.copy_value, "20");
+    }
 }
