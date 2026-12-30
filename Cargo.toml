@@ -1,6 +1,6 @@
 [package]
 name = "kelp"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 
 [lib]
@@ -34,7 +34,6 @@ tray-icon = "0.24"
 
 # Logging / Tracing
 tracing = "0.1"
-tracing-subscriber = "0.3"
 
 # Image processing for Icons and Previews
 image = { version = "0.24", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp"] }
@@ -48,13 +47,16 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_System_Registry",
+    "Win32_Security",
     "Foundation",
     "Foundation_Collections",
     "Media_Control",

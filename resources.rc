@@ -1,2 +1,3 @@
-// Windows Executable Icon Resource definition
+// Windows Executable Icon and Per-Monitor V2 DPI Manifest
 1 ICON "assets/icon.ico"
+1 24 "kelp.manifest"
