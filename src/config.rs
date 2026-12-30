@@ -7,6 +7,8 @@ use tracing::info;
 pub struct AppConfig {
     #[serde(default = "default_extensions")]
     pub supported_extensions: Vec<String>,
+    #[serde(default = "default_true")]
+    pub index_all_extensions: bool,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
     #[serde(default = "default_theme")]
@@ -81,43 +83,26 @@ fn default_web_shortcuts() -> Vec<WebShortcut> {
 fn default_false() -> bool { false }
 fn default_true() -> bool { true }
 fn default_hotkey() -> String { "Alt+Space".to_string() }
-fn default_theme() -> String { "dark".to_string() }
+fn default_theme() -> String { "default".to_string() }
 fn default_max_results() -> usize { 15 }
-fn default_animation_speed() -> usize { 150 }
+fn default_animation_speed() -> usize { 160 }
 fn default_web_engine() -> String { "google".to_string() }
 fn default_web_bang() -> String { "!b".to_string() }
 fn default_excluded_paths() -> Vec<String> { Vec::new() }
 
 fn default_extensions() -> Vec<String> {
-    let exts = [
-        "", "exe", "lnk", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf",
-        "json", "xml", "yaml", "yml", "csv", "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico",
-        "svg", "mp4", "mkv", "mov", "avi", "mp3", "wav", "flac", "zip", "rar", "7z", "tar", "gz",
-        "rs", "cpp", "c", "h", "py", "js", "ts", "tsx", "jsx", "java", "cs", "html", "css", "toml",
-        "bat", "cmd", "ps1", "psm1", "msi", "msix", "sql", "env", "log", "ini", "cfg", "conf",
-        "iso", "vue", "svelte", "dart", "apk", "epub", "m4a", "ogg", "opus", "wasm", "sh",
-        "go", "rb", "php", "swift", "kt", "kts", "lua", "reg", "url"
-    ];
-    exts.iter().map(|s| s.to_string()).collect()
+    vec!["*".to_string()]
 }
 
 fn default_search_paths() -> Vec<String> {
-    vec![
-        "%USERPROFILE%\\Desktop".to_string(),
-        "%USERPROFILE%\\Documents".to_string(),
-        "%USERPROFILE%\\Downloads".to_string(),
-        "%USERPROFILE%\\Music".to_string(),
-        "%USERPROFILE%\\Pictures".to_string(),
-        "%USERPROFILE%\\Videos".to_string(),
-        "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs".to_string(),
-        "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs".to_string(),
-    ]
+    crate::indexer::Indexer::default_windows_paths()
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             supported_extensions: default_extensions(),
+            index_all_extensions: true,
             hotkey: default_hotkey(),
             theme: default_theme(),
             max_results: default_max_results(),
@@ -134,7 +119,7 @@ impl Default for AppConfig {
             first_run: true,
             web_shortcuts: default_web_shortcuts(),
             pinned_items: Vec::new(),
-            config_version: 1,
+            config_version: 3,
         }
     }
 }
@@ -145,6 +130,7 @@ impl AppConfig {
         if config_path.exists() {
             if let Ok(content) = fs::read_to_string(config_path) {
                 if let Ok(mut config) = serde_json::from_str::<AppConfig>(&content) {
+                    let mut dirty = false;
                     if config.config_version < 1 {
                         let has_whatsapp = config.web_shortcuts.iter().any(|sc| {
                             sc.alias.eq_ignore_ascii_case("wa")
@@ -162,6 +148,51 @@ impl AppConfig {
                             );
                         }
                         config.config_version = 1;
+                        dirty = true;
+                    }
+                    if config.config_version < 2 {
+                        config.index_all_extensions = true;
+                        config.supported_extensions = default_extensions();
+                        config.theme = "default".to_string();
+                        config.config_version = 2;
+                        dirty = true;
+                    }
+                    if config.config_version < 3 {
+                        // v3: Merge newly auto-discovered project roots (e.g. C:\Antigravity_projects,
+                        // ~/Projects, OneDrive) once so existing users immediately find their projects.
+                        let existing_expanded: Vec<String> = config
+                            .search_paths
+                            .iter()
+                            .map(|p| {
+                                crate::utilities::expand_env_vars(p)
+                                    .replace('/', "\\")
+                                    .trim_end_matches('\\')
+                                    .to_lowercase()
+                            })
+                            .collect();
+                        for discovered in crate::indexer::Indexer::default_windows_paths() {
+                            let norm = crate::utilities::expand_env_vars(&discovered)
+                                .replace('/', "\\")
+                                .trim_end_matches('\\')
+                                .to_lowercase();
+                            if !existing_expanded.iter().any(|e| e == &norm)
+                                && !crate::utilities::is_path_in_user_exclusions(
+                                    &discovered,
+                                    &config.excluded_paths,
+                                )
+                            {
+                                config.search_paths.push(discovered);
+                            }
+                        }
+                        config.config_version = 3;
+                        dirty = true;
+                    }
+                    // Keep theme locked to single default neutral dark theme
+                    if config.theme != "default" {
+                        config.theme = "default".to_string();
+                        dirty = true;
+                    }
+                    if dirty {
                         let _ = config.save(config_path);
                     }
                     info!("Loaded configuration from {:?}", config_path);
@@ -203,7 +234,9 @@ mod tests {
         std::fs::write(&cfg_path, r#"{"hotkey": "Alt+Space", "web_shortcuts": [{"name": "YouTube", "alias": "yt", "url": "https://youtube.com"}]}"#).unwrap();
 
         let loaded = AppConfig::load_or_create(&cfg_path);
-        assert_eq!(loaded.config_version, 1);
+        assert_eq!(loaded.config_version, 3);
+        assert_eq!(loaded.theme, "default");
+        assert!(loaded.index_all_extensions);
         assert!(loaded.pinned_items.is_empty());
         assert!(loaded.web_shortcuts.iter().any(|s| s.alias == "wa" && s.url == "https://web.whatsapp.com"));
 
