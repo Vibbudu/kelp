@@ -23,8 +23,15 @@ impl Storage {
 
         let conn = Connection::open(db_path)?;
         
-        // Enable WAL mode for performance
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // Enable WAL mode, memory temp store, mmap, and larger page cache for fast startup & indexing
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 67108864;
+             PRAGMA cache_size = -16000;
+             PRAGMA busy_timeout = 5000;",
+        )?;
 
         let storage = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -153,15 +160,58 @@ impl Storage {
         Ok(())
     }
 
+    /// Escapes SQL LIKE wildcards (`!`, `%`, `_`) using `!` so Windows backslashes stay intact.
+    fn escape_like_literal(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '!' | '%' | '_' => {
+                    out.push('!');
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
     /// Recursively deletes files starting with a folder path (for folder deletes).
     pub fn delete_folder_recursive(&self, folder_path: &str) -> Result<()> {
         let conn = self.get_conn();
-        let folder_prefix = format!("{}\\", folder_path.trim_end_matches('\\'));
+        let trimmed = folder_path.trim_end_matches('\\');
+        let folder_prefix = format!("{}\\", Self::escape_like_literal(trimmed));
         conn.execute(
-            "DELETE FROM files WHERE full_path = ?1 OR full_path LIKE ?2",
-            params![folder_path, format!("{}%", folder_prefix)],
+            "DELETE FROM files WHERE full_path = ?1 OR full_path LIKE ?2 ESCAPE '!'",
+            params![trimmed, format!("{}%", folder_prefix)],
         )?;
         Ok(())
+    }
+
+    /// Recursively deletes multiple folder paths in a single SQLite transaction.
+    pub fn delete_folders_batch(&self, folder_paths: &[String]) -> Result<()> {
+        if folder_paths.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.get_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM files WHERE full_path = ?1 OR full_path LIKE ?2 ESCAPE '!'",
+            )?;
+            for folder_path in folder_paths {
+                let trimmed = folder_path.trim_end_matches('\\');
+                let folder_prefix = format!("{}\\", Self::escape_like_literal(trimmed));
+                stmt.execute(params![trimmed, format!("{}%", folder_prefix)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Checkpoints SQLite WAL cleanly on application shutdown.
+    pub fn checkpoint_wal(&self) {
+        let conn = self.get_conn();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     /// Deletes all UWP / Store application entries from the database.
@@ -206,6 +256,24 @@ impl Storage {
             results.push(row?);
         }
         Ok(results)
+    }
+
+    /// Loads lightweight `(lowercase_path -> (modified_date, size))` fingerprints for fast delta indexing.
+    pub fn load_file_fingerprints(&self) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        let conn = self.get_conn();
+        let mut stmt = conn.prepare("SELECT full_path, modified_date, size FROM files")?;
+        let rows = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            let modified: i64 = row.get(1)?;
+            let size: i64 = row.get(2)?;
+            Ok((path, modified, size))
+        })?;
+        let mut map = std::collections::HashMap::with_capacity(8192);
+        for row in rows {
+            let (path, modified, size) = row?;
+            map.insert(path.to_lowercase(), (modified, size));
+        }
+        Ok(map)
     }
 
     /// Records that a user selected a specific path for a query.
@@ -331,6 +399,51 @@ mod tests {
         let remaining = storage.load_all_files().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].full_path, "C:\\test\\file2.txt");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_delete_folder_recursive_escapes_like_wildcards() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "kelp_test_like_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = temp_dir.join("test_like.db");
+        let storage = Storage::new(&db_path).expect("Failed to create test storage");
+
+        let files = vec![
+            FileMetadata {
+                id: None,
+                name: "a.txt".to_string(),
+                extension: "txt".to_string(),
+                parent_folder: "C:\\project_1".to_string(),
+                full_path: "C:\\project_1\\a.txt".to_string(),
+                modified_date: 0,
+                size: 10,
+                file_type: FileType::File,
+            },
+            FileMetadata {
+                id: None,
+                name: "b.txt".to_string(),
+                extension: "txt".to_string(),
+                parent_folder: "C:\\projectA1".to_string(),
+                full_path: "C:\\projectA1\\b.txt".to_string(),
+                modified_date: 0,
+                size: 10,
+                file_type: FileType::File,
+            },
+        ];
+
+        storage.save_files(&files).unwrap();
+        storage.delete_folder_recursive("C:\\project_1").unwrap();
+
+        let remaining = storage.load_all_files().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].full_path, "C:\\projectA1\\b.txt");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

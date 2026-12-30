@@ -194,6 +194,31 @@ impl LearningEngine {
         self.cache.read().is_ok()
     }
 
+    /// Returns the top recently/frequently launched paths across all queries (for smart Home quick launch).
+    pub fn get_top_recent_paths(&self, limit: usize) -> Vec<String> {
+        let cache = match self.cache.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut by_path: HashMap<String, (i64, i64)> = HashMap::new();
+        for paths in cache.values() {
+            for (path, &(count, ts)) in paths {
+                let entry = by_path.entry(path.clone()).or_insert((0, 0));
+                entry.0 += count;
+                if ts > entry.1 {
+                    entry.1 = ts;
+                }
+            }
+        }
+        let mut ranked: Vec<(String, i64, i64)> = by_path
+            .into_iter()
+            .map(|(p, (c, t))| (p, c, t))
+            .collect();
+        // Sort primarily by recency bucket + frequency
+        ranked.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        ranked.into_iter().take(limit).map(|(p, _, _)| p).collect()
+    }
+
     /// Clears the in-memory learning cache and purges stored query selections from database.
     pub fn clear_cache(&self) -> Result<(), String> {
         {
