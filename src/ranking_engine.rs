@@ -155,6 +155,21 @@ impl RankingEngine {
 
     /// Ranks results in-place based on all registered signals.
     pub fn rank(&self, results: &mut [SearchResult], query: &SearchQuery) {
+        self.score_all(results, query);
+        results.sort_unstable_by(Self::cmp_results);
+    }
+
+    /// O(N + K log K) top-K ranking using partial selection when result sets are large.
+    pub fn rank_top_k(&self, results: &mut Vec<SearchResult>, query: &SearchQuery, top_k: usize) {
+        self.score_all(results, query);
+        if results.len() > top_k && top_k > 0 {
+            results.select_nth_unstable_by(top_k, Self::cmp_results);
+            results.truncate(top_k);
+        }
+        results.sort_unstable_by(Self::cmp_results);
+    }
+
+    fn score_all(&self, results: &mut [SearchResult], query: &SearchQuery) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -176,16 +191,16 @@ impl RankingEngine {
             }
             result.score = final_score;
         }
+    }
 
-        // Sort descending by final score. On tie, sort alphabetically, then path length
-        results.sort_unstable_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| cmp_ignore_case(&a.metadata.name, &b.metadata.name))
-                .then_with(|| a.metadata.full_path.len().cmp(&b.metadata.full_path.len()))
-                .then_with(|| a.metadata.full_path.cmp(&b.metadata.full_path))
-        });
+    #[inline]
+    fn cmp_results(a: &SearchResult, b: &SearchResult) -> std::cmp::Ordering {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| cmp_ignore_case(&a.metadata.name, &b.metadata.name))
+            .then_with(|| a.metadata.full_path.len().cmp(&b.metadata.full_path.len()))
+            .then_with(|| a.metadata.full_path.cmp(&b.metadata.full_path))
     }
 }
 

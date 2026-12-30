@@ -1187,13 +1187,17 @@ fn empty_recycle_bin() -> Result<(), String> {
         };
 
         unsafe {
-            let _ = SHEmptyRecycleBinW(
+            match SHEmptyRecycleBinW(
                 HWND(std::ptr::null_mut()),
                 None,
                 SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-            );
+            ) {
+                Ok(()) => Ok(()),
+                // E_UNEXPECTED (0x8000FFFF) is returned by Windows when the Recycle Bin is already empty
+                Err(e) if e.code().0 as u32 == 0x8000_FFFF => Ok(()),
+                Err(e) => Err(format!("Failed to empty Recycle Bin: {}", e)),
+            }
         }
-        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1204,11 +1208,16 @@ fn empty_recycle_bin() -> Result<(), String> {
 fn lock_workstation() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("rundll32.exe")
-            .args(["user32.dll,LockWorkStation"])
-            .spawn()
-            .map_err(|e| format!("Failed to lock workstation: {}", e))?;
-        Ok(())
+        #[link(name = "user32")]
+        extern "system" {
+            fn LockWorkStation() -> i32;
+        }
+        let ok = unsafe { LockWorkStation() };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("Failed to lock workstation".to_string())
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
