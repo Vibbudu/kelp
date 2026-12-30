@@ -7,8 +7,9 @@ use crate::result_cache::ResultCache;
 use crate::search_engine::SearchEngine;
 use crate::storage::Storage;
 use crate::watcher::{FileWatcher, WatcherEvent};
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -19,9 +20,87 @@ pub struct UIBridge {
     pub cache: Arc<ResultCache>,
     pub search_engine: SearchEngine,
     pub ranking_engine: RankingEngine,
-    _watcher: Option<FileWatcher>,
+    watcher: Mutex<Option<FileWatcher>>,
+    watcher_tx: Option<mpsc::UnboundedSender<WatcherEvent>>,
     config: RwLock<crate::config::AppConfig>,
-    pub is_indexing: Arc<std::sync::atomic::AtomicBool>,
+    pub is_indexing: Arc<AtomicBool>,
+}
+
+/// Builds a `FileMetadata` from a path on disk, stripping `.lnk` display suffixes and resolving shortcut targets.
+fn build_file_metadata(path: &Path) -> Option<FileMetadata> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let is_dir = metadata.is_dir();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+
+    let extension = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|e| e.to_string_lossy().to_string().to_lowercase())
+            .unwrap_or_default()
+    };
+
+    if extension == "lnk"
+        && name.len() >= 4
+        && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".lnk")
+    {
+        name.truncate(name.len() - 4);
+    }
+
+    let full_path = path.to_string_lossy().to_string();
+    if !is_dir && crate::utilities::is_junk_start_menu_entry(&name, &full_path) {
+        return None;
+    }
+
+    let parent_folder = path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let size = if is_dir { 0 } else { metadata.len() as i64 };
+    let modified_date = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let file_type = if is_dir {
+        crate::models::FileType::Folder
+    } else if extension == "exe" {
+        crate::models::FileType::Application
+    } else if extension == "lnk" {
+        if let Some(target) = crate::utilities::resolve_lnk(path) {
+            if target
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                crate::models::FileType::Application
+            } else {
+                crate::models::FileType::Shortcut
+            }
+        } else {
+            crate::models::FileType::Shortcut
+        }
+    } else {
+        crate::models::FileType::File
+    };
+
+    Some(FileMetadata {
+        id: None,
+        name,
+        extension,
+        parent_folder,
+        full_path,
+        modified_date,
+        size,
+        file_type,
+    })
 }
 
 impl UIBridge {
@@ -50,31 +129,33 @@ impl UIBridge {
 
         let config_c = app_config.clone();
 
-        // 4. Spawn non-blocking background crawler (initial or incremental)
-        let mut combined_paths = paths_to_watch.to_vec();
-        for p in &app_config.search_paths {
-            if !combined_paths.iter().any(|existing| existing.eq_ignore_ascii_case(p)) {
-                combined_paths.push(p.clone());
-            }
-        }
+        // Respect user-configured search_paths when present; fall back to defaults only if empty.
+        let active_paths = if !app_config.search_paths.is_empty() {
+            app_config.search_paths.clone()
+        } else {
+            paths_to_watch.to_vec()
+        };
 
-        let paths_bg = combined_paths.clone();
+        let paths_bg = active_paths.clone();
         let storage_bg = storage.clone();
         let index_bg = Arc::clone(&index);
         let cache_bg = Arc::clone(&cache);
         let config_thread = config_c.clone();
         let is_initial = index.len() == 0;
-        let is_indexing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_indexing = Arc::new(AtomicBool::new(true));
         let is_indexing_bg = Arc::clone(&is_indexing);
 
         if is_initial {
             info!("Database index empty. Triggering initial non-blocking background scan...");
         } else {
-            info!("Loaded {} items from database into memory index. Triggering background sync...", index.len());
+            info!(
+                "Loaded {} items from database into memory index. Triggering background sync...",
+                index.len()
+            );
         }
 
         tokio::spawn(async move {
-            tokio::task::spawn_blocking(move || {
+            let _ = tokio::task::spawn_blocking(move || {
                 let indexer = Indexer::new(storage_bg.clone(), config_thread);
                 match indexer.index_paths(&paths_bg) {
                     Ok(count) => {
@@ -88,221 +169,83 @@ impl UIBridge {
                         error!("Background indexing failed: {}", e);
                     }
                 }
-                is_indexing_bg.store(false, std::sync::atomic::Ordering::SeqCst);
-            });
+                is_indexing_bg.store(false, Ordering::SeqCst);
+            })
+            .await;
         });
 
         // 5. Setup Watcher & Event Channel
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let watcher = FileWatcher::new(&combined_paths, tx, app_config.clone())?;
+        let watcher = FileWatcher::new(&active_paths, tx.clone(), app_config.clone())?;
 
         let watcher_index = Arc::clone(&index);
         let watcher_storage = storage.clone();
         let watcher_cache = Arc::clone(&cache);
 
-        // 6. Spawn Background Event Listener Task
+        // 6. Spawn serialized background event listener task (awaits each batch so events never race out-of-order)
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
-                match event {
+                let storage = watcher_storage.clone();
+                let idx = Arc::clone(&watcher_index);
+                let query_cache = Arc::clone(&watcher_cache);
+
+                let _ = tokio::task::spawn_blocking(move || match event {
                     WatcherEvent::CreatedOrModified(path) => {
                         if !path.exists() {
-                            continue;
+                            return;
                         }
-                        let storage = watcher_storage.clone();
-                        let idx = Arc::clone(&watcher_index);
-                        let query_cache = Arc::clone(&watcher_cache);
-
-                        tokio::task::spawn_blocking(move || {
-                            if let Ok(metadata) = std::fs::metadata(&path) {
-                                let is_dir = metadata.is_dir();
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                if name.is_empty() {
-                                    return;
-                                }
-
-                                let extension = if is_dir {
-                                    String::new()
-                                } else {
-                                    path.extension()
-                                        .map(|e| e.to_string_lossy().to_string().to_lowercase())
-                                        .unwrap_or_default()
-                                };
-
-                                let parent = path
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                let size = if is_dir { 0 } else { metadata.len() as i64 };
-                                let modified = metadata
-                                    .modified()
-                                    .ok()
-                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                    .map(|d| d.as_secs() as i64)
-                                    .unwrap_or(0);
-
-                                let file_type = if is_dir {
-                                    crate::models::FileType::Folder
-                                } else if extension == "exe" {
-                                    crate::models::FileType::Application
-                                } else if extension == "lnk" {
-                                    if let Some(target) = crate::utilities::resolve_lnk(&path) {
-                                        if target.extension().is_some_and(|ext| ext == "exe") {
-                                            crate::models::FileType::Application
-                                        } else {
-                                            crate::models::FileType::Shortcut
-                                        }
-                                    } else {
-                                        crate::models::FileType::Shortcut
-                                    }
-                                } else {
-                                    crate::models::FileType::File
-                                };
-
-                                let file_meta = FileMetadata {
-                                    id: None,
-                                    name,
-                                    extension,
-                                    parent_folder: parent,
-                                    full_path: path.to_string_lossy().to_string(),
-                                    modified_date: modified,
-                                    size,
-                                    file_type,
-                                };
-
-                                // Update SQLite
-                                if let Err(e) = storage.save_file(&file_meta) {
-                                    error!("Failed to save watched file: {:?}", e);
-                                }
-
-                                // Update Memory Index
-                                idx.add_or_update(file_meta);
-
-                                // Invalidate query cache
-                                query_cache.clear();
+                        if let Some(file_meta) = build_file_metadata(&path) {
+                            if let Err(e) = storage.save_file(&file_meta) {
+                                error!("Failed to save watched file: {:?}", e);
                             }
-                        });
-                    }
-                    WatcherEvent::BatchUpdated { created_or_modified, deleted } => {
-                        let storage = watcher_storage.clone();
-                        let idx = Arc::clone(&watcher_index);
-                        let query_cache = Arc::clone(&watcher_cache);
-
-                        tokio::task::spawn_blocking(move || {
-                            let mut batch_to_save = Vec::new();
-
-                            for path in created_or_modified {
-                                if !path.exists() {
-                                    continue;
-                                }
-                                if let Ok(metadata) = std::fs::metadata(&path) {
-                                    let is_dir = metadata.is_dir();
-                                    let mut name = path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    if name.is_empty() {
-                                        continue;
-                                    }
-
-                                    let extension = if is_dir {
-                                        String::new()
-                                    } else {
-                                        path.extension()
-                                            .map(|e| e.to_string_lossy().to_string().to_lowercase())
-                                            .unwrap_or_default()
-                                    };
-
-                                    if extension == "lnk" && name.to_lowercase().ends_with(".lnk") {
-                                        name = name[..name.len() - 4].to_string();
-                                    }
-
-                                    let parent = path
-                                        .parent()
-                                        .map(|p| p.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    let size = if is_dir { 0 } else { metadata.len() as i64 };
-                                    let modified = metadata
-                                        .modified()
-                                        .ok()
-                                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0);
-
-                                    let file_type = if is_dir {
-                                        crate::models::FileType::Folder
-                                    } else if extension == "exe" {
-                                        crate::models::FileType::Application
-                                    } else if extension == "lnk" {
-                                        if let Some(target) = crate::utilities::resolve_lnk(&path) {
-                                            if target.extension().is_some_and(|ext| ext == "exe") {
-                                                crate::models::FileType::Application
-                                            } else {
-                                                crate::models::FileType::Shortcut
-                                            }
-                                        } else {
-                                            crate::models::FileType::Shortcut
-                                        }
-                                    } else {
-                                        crate::models::FileType::File
-                                    };
-
-                                    batch_to_save.push(FileMetadata {
-                                        id: None,
-                                        name,
-                                        extension,
-                                        parent_folder: parent,
-                                        full_path: path.to_string_lossy().to_string(),
-                                        modified_date: modified,
-                                        size,
-                                        file_type,
-                                    });
-                                }
-                            }
-
-                            // 1. Batch write to SQLite and update MemoryIndex
-                            if !batch_to_save.is_empty() {
-                                if let Err(e) = storage.save_files(&batch_to_save) {
-                                    error!("Failed to save batch watched files: {:?}", e);
-                                }
-                                idx.add_or_update_batch(batch_to_save);
-                            }
-
-                            // 2. Batch delete from SQLite and update MemoryIndex
-                            if !deleted.is_empty() {
-                                let deleted_strings: Vec<String> = deleted.iter().map(|p| p.to_string_lossy().to_string()).collect();
-                                for path_str in &deleted_strings {
-                                    let _ = storage.delete_folder_recursive(path_str);
-                                }
-                                idx.remove_prefix_batch(&deleted_strings);
-                            }
-
-                            // 3. Clear cache once for the entire batch
+                            idx.add_or_update(file_meta);
                             query_cache.clear();
-                        });
+                        }
+                    }
+                    WatcherEvent::BatchUpdated {
+                        created_or_modified,
+                        deleted,
+                    } => {
+                        let mut batch_to_save = Vec::new();
+                        for path in created_or_modified {
+                            if !path.exists() {
+                                continue;
+                            }
+                            if let Some(file_meta) = build_file_metadata(&path) {
+                                batch_to_save.push(file_meta);
+                            }
+                        }
+
+                        if !batch_to_save.is_empty() {
+                            if let Err(e) = storage.save_files(&batch_to_save) {
+                                error!("Failed to save batch watched files: {:?}", e);
+                            }
+                            idx.add_or_update_batch(batch_to_save);
+                        }
+
+                        if !deleted.is_empty() {
+                            let deleted_strings: Vec<String> = deleted
+                                .iter()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .collect();
+                            if let Err(e) = storage.delete_folders_batch(&deleted_strings) {
+                                error!("Failed to batch delete watched folders: {:?}", e);
+                            }
+                            idx.remove_prefix_batch(&deleted_strings);
+                        }
+
+                        query_cache.clear();
                     }
                     WatcherEvent::Deleted(path) => {
                         let path_str = path.to_string_lossy().to_string();
-                        let storage = watcher_storage.clone();
-                        let idx = Arc::clone(&watcher_index);
-                        let query_cache = Arc::clone(&watcher_cache);
-
-                        tokio::task::spawn_blocking(move || {
-                            // Update SQLite
-                            if let Err(e) = storage.delete_folder_recursive(&path_str) {
-                                error!("Failed to delete watched folder: {:?}", e);
-                            }
-
-                            // Update Memory Index
-                            idx.remove_prefix(&path_str);
-
-                            // Invalidate query cache
-                            query_cache.clear();
-                        });
+                        if let Err(e) = storage.delete_folder_recursive(&path_str) {
+                            error!("Failed to delete watched folder: {:?}", e);
+                        }
+                        idx.remove_prefix(&path_str);
+                        query_cache.clear();
                     }
-                }
+                })
+                .await;
             }
         });
 
@@ -317,7 +260,8 @@ impl UIBridge {
             cache,
             search_engine,
             ranking_engine,
-            _watcher: Some(watcher),
+            watcher: Mutex::new(Some(watcher)),
+            watcher_tx: Some(tx),
             config: RwLock::new(app_config),
             is_indexing,
         })
@@ -334,9 +278,31 @@ impl UIBridge {
 
     /// Unified search pipeline returning `(results, search_time_ms, rank_time_ms)`.
     pub fn search_with_metrics(&self, raw_query: &str) -> (Vec<SearchResult>, f64, f64) {
+        self.search_with_metrics_cancellable(raw_query, None, 0, true)
+            .unwrap_or_else(|| (Vec::new(), 0.0, 0.0))
+    }
+
+    /// Cancellable unified search pipeline. When `include_inline_icons` is false (used when WebView
+    /// fetches icons asynchronously via `kelp://localhost/icon`), icon extraction does not block search.
+    pub fn search_with_metrics_cancellable(
+        &self,
+        raw_query: &str,
+        cancel_token: Option<&AtomicU64>,
+        expected_id: u64,
+        include_inline_icons: bool,
+    ) -> Option<(Vec<SearchResult>, f64, f64)> {
+        let is_cancelled = || {
+            cancel_token
+                .map(|t| t.load(Ordering::Relaxed) != expected_id)
+                .unwrap_or(false)
+        };
+        if is_cancelled() {
+            return None;
+        }
+
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
-            return (Vec::new(), 0.0, 0.0);
+            return Some((Vec::new(), 0.0, 0.0));
         }
 
         let lower = trimmed.to_lowercase();
@@ -358,25 +324,31 @@ impl UIBridge {
                 match_type: "KillCommandHint".to_string(),
                 icon_base64: None,
             }];
-            return (results, 0.0, 0.0);
+            return Some((results, 0.0, 0.0));
         } else if let Some(target_raw) = lower.strip_prefix("kill ") {
             let target = target_raw.trim();
             let procs = crate::process::get_running_user_applications();
             let mut results = Vec::new();
             for p in procs {
+                if is_cancelled() {
+                    return None;
+                }
                 if target.is_empty()
                     || p.name.to_lowercase().contains(target)
                     || p.title.to_lowercase().contains(target)
                 {
-                    let icon_base64 = p
-                        .exe_path
-                        .as_deref()
-                        .and_then(crate::utilities::get_icon_from_exe_path);
+                    let icon_base64 = if include_inline_icons {
+                        p.exe_path
+                            .as_deref()
+                            .and_then(crate::utilities::get_icon_from_exe_path)
+                    } else {
+                        None
+                    };
                     results.push(SearchResult {
                         metadata: crate::models::FileMetadata {
                             id: None,
                             name: format!("{} (PID: {})", p.name, p.pid),
-                            extension: String::new(),
+                            extension: p.exe_path.unwrap_or_default(),
                             parent_folder: format!("{} — Terminate Application", p.title),
                             full_path: format!("kill://{}", p.pid),
                             modified_date: 0,
@@ -390,7 +362,7 @@ impl UIBridge {
                 }
             }
             results.truncate(20);
-            return (results, 0.0, 0.0);
+            return Some((results, 0.0, 0.0));
         }
 
         // 0b. Window Switcher Command Workflow ("win" or "win <window/app>")
@@ -399,19 +371,25 @@ impl UIBridge {
             let windows = crate::process::get_open_windows();
             let mut results = Vec::new();
             for w in windows {
+                if is_cancelled() {
+                    return None;
+                }
                 if target.is_empty()
                     || w.name.to_lowercase().contains(target)
                     || w.title.to_lowercase().contains(target)
                 {
-                    let icon_base64 = w
-                        .exe_path
-                        .as_deref()
-                        .and_then(crate::utilities::get_icon_from_exe_path);
+                    let icon_base64 = if include_inline_icons {
+                        w.exe_path
+                            .as_deref()
+                            .and_then(crate::utilities::get_icon_from_exe_path)
+                    } else {
+                        None
+                    };
                     results.push(SearchResult {
                         metadata: crate::models::FileMetadata {
                             id: None,
                             name: w.title.clone(),
-                            extension: "SwitchWindow".to_string(),
+                            extension: w.exe_path.unwrap_or_else(|| "SwitchWindow".to_string()),
                             parent_folder: format!("{} (PID: {}) — Switch to Window", w.name, w.pid),
                             full_path: format!("focus://{}", w.hwnd),
                             modified_date: 0,
@@ -446,7 +424,7 @@ impl UIBridge {
                 });
             }
             results.truncate(15);
-            return (results, 0.0, 0.0);
+            return Some((results, 0.0, 0.0));
         }
 
         // 0c. Clipboard History Command Workflow ("clip", "clipboard", "cb", "clip <query>")
@@ -455,8 +433,13 @@ impl UIBridge {
                 let setting_matches = crate::windows_settings::search_settings(trimmed);
                 clip_results.extend(setting_matches);
                 clip_results.truncate(15);
-                return (clip_results, 0.0, 0.0);
+                return Some((clip_results, 0.0, 0.0));
             }
+        }
+
+        // 0d. Direct Filesystem Path Shortcut (e.g. `C:\Antigravity_projects`, `%APPDATA%`, `~\Desktop`)
+        if let Some(direct_res) = Self::try_direct_path_result(trimmed, include_inline_icons) {
+            return Some((vec![direct_res], 0.05, 0.0));
         }
 
         // Check if query triggers a dynamic non-deterministic generator (UUID, timestamp, password, coin, dice)
@@ -464,21 +447,34 @@ impl UIBridge {
 
         // Exact cache hit check (fast path for backspacing or repeated queries)
         if !is_dynamic_tool {
-            if let Some(cached) = self.cache.get_exact(trimmed) {
-                return (cached, 0.01, 0.0);
+            if let Some(mut cached) = self.cache.get_exact(trimmed) {
+                if include_inline_icons {
+                    for r in &mut cached {
+                        if r.icon_base64.is_none() && Self::needs_file_icon(&r.match_type) {
+                            r.icon_base64 = Some(crate::utilities::get_icon_cached(&r.metadata));
+                        }
+                    }
+                }
+                return Some((cached, 0.01, 0.0));
             }
         }
 
         let search_start = std::time::Instant::now();
         let query = crate::query_parser::parse_query(raw_query);
 
-        // 1. Execute File Search (leveraging prefix subset cache if available)
-        let (mut results, matched_files) = self.search_engine.search(&query);
+        // 1. Execute File Search (leveraging prefix subset cache & cooperative cancellation)
+        let (mut results, matched_files) =
+            self.search_engine
+                .search_cancellable(&query, cancel_token, expected_id)?;
         let search_time_ms = search_start.elapsed().as_micros() as f64 / 1000.0;
 
-        // 2. Score and Sort matching file results
+        if is_cancelled() {
+            return None;
+        }
+
+        // 2. Score and Top-K partial sort matching file results in O(N + K log K)
         let rank_start = std::time::Instant::now();
-        self.ranking_engine.rank(&mut results, &query);
+        self.ranking_engine.rank_top_k(&mut results, &query, 96);
         let rank_time_ms = rank_start.elapsed().as_micros() as f64 / 1000.0;
 
         // 2b. Deduplicate applications and shortcuts by normalized name so the UI never renders duplicate apps
@@ -587,7 +583,11 @@ impl UIBridge {
 
         for pinned in &cfg.pinned_items {
             if pinned.name.to_lowercase().contains(&lower) {
-                matched_pinned_items.push(Self::pinned_item_to_search_result(pinned, 1.25));
+                matched_pinned_items.push(self.pinned_item_to_search_result(
+                    pinned,
+                    1.25,
+                    include_inline_icons,
+                ));
             }
         }
 
@@ -672,25 +672,18 @@ impl UIBridge {
         let max_res = cfg.max_results.clamp(5, 30);
         results.truncate(max_res);
 
-        // 5. Populate Base64 icon strings for file/app results (cached)
-        for r in &mut results {
-            if matches!(
-                r.match_type.as_str(),
-                "WindowsSetting"
-                    | "WebShortcut"
-                    | "Calculator"
-                    | "UnitConversion"
-                    | "QuickTool"
-                    | "ClipboardItem"
-                    | "ClipboardHint"
-                    | "SwitchWindow"
-                    | "WindowCommandHint"
-                    | "KillProcess"
-                    | "KillCommandHint"
-            ) {
-                continue;
+        // 5. Populate Base64 icon strings only when requested (tests/legacy callers);
+        // the WebView UI fetches crisp 96x96 icons asynchronously via `kelp://localhost/icon`.
+        if include_inline_icons {
+            for r in &mut results {
+                if is_cancelled() {
+                    return None;
+                }
+                if !Self::needs_file_icon(&r.match_type) {
+                    continue;
+                }
+                r.icon_base64 = Some(crate::utilities::get_icon_cached(&r.metadata));
             }
-            r.icon_base64 = Some(crate::utilities::get_icon_cached(&r.metadata));
         }
 
         // 6. Update Result Cache with matching file candidates and final merged results
@@ -698,7 +691,26 @@ impl UIBridge {
             self.cache.insert(raw_query, matched_files, results.clone());
         }
 
-        (results, search_time_ms, rank_time_ms)
+        Some((results, search_time_ms, rank_time_ms))
+    }
+
+    #[inline]
+    fn needs_file_icon(match_type: &str) -> bool {
+        !matches!(
+            match_type,
+            "WindowsSetting"
+                | "WebShortcut"
+                | "Calculator"
+                | "UnitConversion"
+                | "QuickTool"
+                | "ClipboardItem"
+                | "ClipboardHint"
+                | "SwitchWindow"
+                | "WindowCommandHint"
+                | "KillProcess"
+                | "KillCommandHint"
+                | "SystemCommand"
+        )
     }
 
     /// Logs result selection to learning engine cache and storage.
@@ -713,7 +725,10 @@ impl UIBridge {
 
     /// Helper to check if the background filesystem watcher thread is active
     pub fn is_watcher_running(&self) -> bool {
-        self._watcher.is_some()
+        match self.watcher.lock() {
+            Ok(g) => g.is_some(),
+            Err(p) => p.into_inner().is_some(),
+        }
     }
 
     /// Helper to check if the learning selection database cache is ready
@@ -721,12 +736,83 @@ impl UIBridge {
         self.learning.is_ready()
     }
 
-    /// Performs a manual full reindexing of given paths, updating memory index and caches.
+    /// Reloads the filesystem watcher when search paths or exclusion filters change in Settings.
+    pub fn reload_watcher(&self, cfg: &crate::config::AppConfig) {
+        let Some(ref tx) = self.watcher_tx else {
+            return;
+        };
+        let paths = if !cfg.search_paths.is_empty() {
+            cfg.search_paths.clone()
+        } else {
+            Indexer::default_windows_paths()
+        };
+        match FileWatcher::new(&paths, tx.clone(), cfg.clone()) {
+            Ok(new_watcher) => {
+                let mut guard = match self.watcher.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                *guard = Some(new_watcher);
+                info!("Reloaded FileWatcher with {} search path(s).", paths.len());
+            }
+            Err(e) => {
+                warn!("Failed to reload FileWatcher: {}", e);
+            }
+        }
+    }
+
+    /// Incrementally updates SQLite & MemoryIndex for moved files/folders without a full disk re-crawl.
+    pub fn apply_moved_paths(&self, moved_pairs: &[(PathBuf, PathBuf)]) {
+        if moved_pairs.is_empty() {
+            return;
+        }
+        let old_paths: Vec<String> = moved_pairs
+            .iter()
+            .map(|(old, _)| old.to_string_lossy().to_string())
+            .collect();
+
+        let _ = self._storage.delete_folders_batch(&old_paths);
+        self.index.remove_prefix_batch(&old_paths);
+
+        let cfg = self.get_config();
+        let mut new_entries = Vec::new();
+        for (_, new_path) in moved_pairs {
+            if !new_path.exists() {
+                continue;
+            }
+            if new_path.is_dir() {
+                for entry in walkdir::WalkDir::new(new_path)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(|e| !crate::utilities::should_exclude_dir_entry(e, &cfg))
+                    .filter_map(|e| e.ok())
+                {
+                    if let Some(meta) = build_file_metadata(entry.path()) {
+                        new_entries.push(meta);
+                    }
+                }
+            } else if !crate::utilities::should_exclude_path(new_path, &cfg) {
+                if let Some(meta) = build_file_metadata(new_path) {
+                    new_entries.push(meta);
+                }
+            }
+        }
+
+        if !new_entries.is_empty() {
+            let _ = self._storage.save_files(&new_entries);
+            self.index.add_or_update_batch(new_entries);
+        }
+        self.cache.clear();
+    }
+
+    /// Performs a manual full reindexing of given paths (including fresh UWP/Store app sync).
     pub fn reindex_blocking(&self, paths: &[String]) -> Result<usize, String> {
-        self.is_indexing.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.is_indexing.store(true, Ordering::SeqCst);
         let indexer = Indexer::new(self._storage.clone(), self.get_config());
-        let res = indexer.index_paths(paths).map_err(|e| e.to_string());
-        self.is_indexing.store(false, std::sync::atomic::Ordering::SeqCst);
+        let res = indexer
+            .index_paths_with_uwp_refresh(paths)
+            .map_err(|e| e.to_string());
+        self.is_indexing.store(false, Ordering::SeqCst);
         let count = res?;
         if let Ok(new_files) = self._storage.load_all_files() {
             self.index.rebuild(new_files);
@@ -737,14 +823,20 @@ impl UIBridge {
 
     /// Returns true if background crawling or manual reindexing is active.
     pub fn is_indexing(&self) -> bool {
-        self.is_indexing.load(std::sync::atomic::Ordering::SeqCst)
+        self.is_indexing.load(Ordering::SeqCst)
     }
 
-    /// Clears both in-memory and SQLite learning query history and clears result caches.
+    /// Clears in-memory and SQLite learning query history, result cache, and icon cache.
     pub fn clear_learning_cache(&self) -> Result<(), String> {
         self.learning.clear_cache()?;
         self.cache.clear();
+        crate::utilities::clear_icon_cache();
         Ok(())
+    }
+
+    /// Cleanly checkpoints SQLite WAL on shutdown.
+    pub fn shutdown(&self) {
+        self._storage.checkpoint_wal();
     }
 
     /// Returns a clone of the current AppConfig.
@@ -758,20 +850,37 @@ impl UIBridge {
         }
     }
 
-    /// Updates the in-memory AppConfig reference and clears stale cached search results.
+    /// Updates the in-memory AppConfig reference, reloads FileWatcher if paths/exclusions changed,
+    /// and clears stale cached search results.
     pub fn update_config(&self, config: crate::config::AppConfig) {
-        match self.config.write() {
-            Ok(mut guard) => *guard = config,
-            Err(poisoned) => {
-                warn!("UIBridge config write lock poisoned, recovering");
-                *poisoned.into_inner() = config;
-            }
+        let should_reload_watcher = {
+            let mut guard = match self.config.write() {
+                Ok(g) => g,
+                Err(poisoned) => {
+                    warn!("UIBridge config write lock poisoned, recovering");
+                    poisoned.into_inner()
+                }
+            };
+            let changed = guard.search_paths != config.search_paths
+                || guard.excluded_paths != config.excluded_paths
+                || guard.supported_extensions != config.supported_extensions;
+            *guard = config.clone();
+            changed
+        };
+        crate::logger::set_debug_logging(config.debug_logging);
+        if should_reload_watcher {
+            self.reload_watcher(&config);
         }
         self.cache.clear();
     }
 
-    /// Converts a PinnedItem into a displayable SearchResult with appropriate metadata and icon.
-    fn pinned_item_to_search_result(item: &crate::config::PinnedItem, score: f64) -> SearchResult {
+    /// Converts a PinnedItem into a displayable SearchResult, hydrating live metadata from the index when available.
+    fn pinned_item_to_search_result(
+        &self,
+        item: &crate::config::PinnedItem,
+        score: f64,
+        include_inline_icons: bool,
+    ) -> SearchResult {
         let ft_lower = item.file_type.to_lowercase();
         let file_type = if ft_lower == "folder" || ft_lower == "directory" {
             crate::models::FileType::Folder
@@ -789,6 +898,8 @@ impl UIBridge {
             || item.path.starts_with("action:")
             || item.path.starts_with("ms-settings:")
             || item.path.starts_with("ms-screenclip:");
+
+        let indexed = self.index.get_by_path(&item.path);
 
         let mut parent_folder = item.parent_folder.clone();
         if !is_web_or_virtual && !Path::new(&item.path).exists() {
@@ -812,21 +923,38 @@ impl UIBridge {
             file_type.as_str().to_string()
         };
 
+        let (modified_date, size) = if let Some(real) = indexed {
+            (real.modified_date, real.size)
+        } else if !is_web_or_virtual {
+            std::fs::metadata(&item.path)
+                .ok()
+                .map(|m| {
+                    let mod_ts = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let sz = if m.is_dir() { 0 } else { m.len() as i64 };
+                    (mod_ts, sz)
+                })
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+
         let meta = FileMetadata {
             id: None,
             name: item.name.clone(),
             extension: item.extension.clone(),
             parent_folder,
             full_path: item.path.clone(),
-            modified_date: 0,
-            size: 0,
+            modified_date,
+            size,
             file_type,
         };
 
-        let icon_base64 = if matches!(
-            match_type.as_str(),
-            "WebShortcut" | "WindowsSetting" | "SystemCommand"
-        ) {
+        let icon_base64 = if !include_inline_icons || !Self::needs_file_icon(&match_type) {
             None
         } else {
             Some(crate::utilities::get_icon_cached(&meta))
@@ -842,11 +970,116 @@ impl UIBridge {
 
     /// Returns SearchResult items for all user-pinned apps, websites, folders, and files.
     pub fn get_pinned_search_results(&self) -> Vec<SearchResult> {
+        self.get_pinned_search_results_with_icons(true)
+    }
+
+    /// Variant allowing WebView callers to skip inline base64 icons (served via custom protocol).
+    pub fn get_pinned_search_results_with_icons(&self, include_inline_icons: bool) -> Vec<SearchResult> {
         let cfg = self.get_config();
         cfg.pinned_items
             .iter()
-            .map(|item| Self::pinned_item_to_search_result(item, 1.0))
+            .map(|item| self.pinned_item_to_search_result(item, 1.0, include_inline_icons))
             .collect()
+    }
+
+    /// Returns recently / frequently launched existing items for smart Home quick launch.
+    pub fn get_recent_search_results(&self, limit: usize) -> Vec<SearchResult> {
+        let recent_paths = self.learning.get_top_recent_paths(limit * 3);
+        let mut results = Vec::new();
+        for path in recent_paths {
+            if results.len() >= limit {
+                break;
+            }
+            if path.starts_with("copy:")
+                || path.starts_with("kill://")
+                || path.starts_with("focus://")
+                || path.starts_with("action:")
+                || path.starts_with("ms-")
+            {
+                continue;
+            }
+            if let Some(meta) = self.index.get_by_path(&path) {
+                let is_virtual = meta.full_path.starts_with("shell:")
+                    || meta.full_path.starts_with("http://")
+                    || meta.full_path.starts_with("https://");
+                if !is_virtual && !Path::new(&meta.full_path).exists() {
+                    continue;
+                }
+                let match_type = meta.file_type.as_str().to_string();
+                results.push(SearchResult {
+                    metadata: meta,
+                    score: 1.0,
+                    match_type,
+                    icon_base64: None,
+                });
+            }
+        }
+        results
+    }
+
+    /// Resolves direct path queries like `C:\Antigravity_projects`, `%APPDATA%`, or `~\Desktop`
+    /// into an instant navigable SearchResult even if the path is outside indexed roots.
+    fn try_direct_path_result(trimmed: &str, include_inline_icons: bool) -> Option<SearchResult> {
+        let looks_like_path = trimmed == "~"
+            || trimmed.starts_with("~\\")
+            || trimmed.starts_with("~/")
+            || (trimmed.len() >= 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':'
+                && (trimmed.len() == 2
+                    || trimmed.as_bytes()[2] == b'\\'
+                    || trimmed.as_bytes()[2] == b'/'))
+            || (trimmed.starts_with('%') && trimmed.matches('%').count() >= 2);
+        if !looks_like_path {
+            return None;
+        }
+
+        let expanded = if trimmed == "~" || trimmed.starts_with("~\\") || trimmed.starts_with("~/") {
+            let home = std::env::var("USERPROFILE").ok()?;
+            if trimmed == "~" {
+                home
+            } else {
+                format!("{}\\{}", home.trim_end_matches('\\'), &trimmed[2..])
+            }
+        } else {
+            crate::utilities::expand_env_vars(trimmed)
+        }
+        .replace('/', "\\");
+
+        let p = Path::new(&expanded);
+        if !p.exists() {
+            return None;
+        }
+        let meta = build_file_metadata(p).or_else(|| {
+            // Root drive like `C:\` has empty file_name()
+            if p.is_dir() {
+                Some(FileMetadata {
+                    id: None,
+                    name: expanded.clone(),
+                    extension: String::new(),
+                    parent_folder: "Local Drive".to_string(),
+                    full_path: expanded.clone(),
+                    modified_date: 0,
+                    size: 0,
+                    file_type: crate::models::FileType::Folder,
+                })
+            } else {
+                None
+            }
+        })?;
+
+        let icon_base64 = if include_inline_icons {
+            Some(crate::utilities::get_icon_cached(&meta))
+        } else {
+            None
+        };
+        let match_type = meta.file_type.as_str().to_string();
+        Some(SearchResult {
+            metadata: meta,
+            score: 2.0,
+            match_type,
+            icon_base64,
+        })
     }
 
     /// Toggles an item in `pinned_items`, saves `config.json`, and clears query cache.
@@ -1002,9 +1235,10 @@ mod tests {
             cache,
             search_engine,
             ranking_engine,
-            _watcher: None,
+            watcher: Mutex::new(None),
+            watcher_tx: None,
             config: RwLock::new(config),
-            is_indexing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            is_indexing: Arc::new(AtomicBool::new(false)),
         };
 
         assert_eq!(bridge.index.len(), 2);
@@ -1080,9 +1314,10 @@ mod tests {
             cache,
             search_engine,
             ranking_engine,
-            _watcher: None,
+            watcher: Mutex::new(None),
+            watcher_tx: None,
             config: RwLock::new(config),
-            is_indexing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            is_indexing: Arc::new(AtomicBool::new(false)),
         };
 
         // 1. Natural language Windows action: "change theme to light mode"
@@ -1213,6 +1448,11 @@ mod tests {
         );
         assert!(!pinned_after);
         assert_eq!(cfg2.pinned_items.len(), 1);
+
+        // 13. Direct filesystem path navigation
+        let direct = UIBridge::try_direct_path_result(&temp_dir.to_string_lossy(), false);
+        assert!(direct.is_some());
+        assert_eq!(direct.unwrap().metadata.file_type, crate::models::FileType::Folder);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
