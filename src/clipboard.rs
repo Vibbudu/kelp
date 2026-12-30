@@ -1,12 +1,13 @@
 use crate::models::{FileMetadata, FileType, SearchResult};
+use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_CLIPBOARD_HISTORY: usize = 25;
-const MAX_ENTRY_CHARS: usize = 8192;
+const MAX_CLIPBOARD_HISTORY: usize = 50;
+const MAX_ENTRY_CHARS: usize = 16384;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ClipboardEntry {
     pub text: String,
     pub timestamp: i64,
@@ -228,7 +229,24 @@ mod win_clip {
     use std::ptr::null_mut;
 
     const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const GMEM_ZEROINIT: u32 = 0x0040;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt: Point,
+        f_nc: i32,
+        f_wide: i32,
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -259,6 +277,7 @@ mod win_clip {
         false
     }
 
+    #[allow(dead_code)]
     pub fn clear_clipboard_native() -> Result<(), String> {
         unsafe {
             if !open_clipboard_retry() {
@@ -301,6 +320,77 @@ mod win_clip {
                 let _ = GlobalFree(hmem);
                 let _ = CloseClipboard();
                 return Err("SetClipboardData failed".to_string());
+            }
+
+            let _ = CloseClipboard();
+            Ok(())
+        }
+    }
+
+    /// Places one or more filesystem paths onto the Windows clipboard as `CF_HDROP`
+    /// so Ctrl+V in File Explorer, Discord, Slack, WhatsApp, or Email pastes the real item.
+    pub fn set_clipboard_files_native(paths: &[&str]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("No file paths provided".to_string());
+        }
+
+        // Build double-null-terminated UTF-16 multi-string: path1\0path2\0\0
+        let mut wide_paths: Vec<u16> = Vec::new();
+        for p in paths {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            wide_paths.extend(trimmed.encode_utf16());
+            wide_paths.push(0);
+        }
+        if wide_paths.is_empty() {
+            return Err("No valid file paths provided".to_string());
+        }
+        wide_paths.push(0); // final list terminator
+
+        let header_size = std::mem::size_of::<DropFiles>();
+        let data_size = wide_paths.len() * std::mem::size_of::<u16>();
+        let total_size = header_size + data_size;
+
+        unsafe {
+            if !open_clipboard_retry() {
+                return Err("Failed to open Windows clipboard".to_string());
+            }
+
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_size);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return Err("GlobalAlloc failed for CF_HDROP".to_string());
+            }
+
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err("GlobalLock failed for CF_HDROP".to_string());
+            }
+
+            let drop_files = DropFiles {
+                p_files: header_size as u32,
+                pt: Point { x: 0, y: 0 },
+                f_nc: 0,
+                f_wide: 1, // UTF-16
+            };
+            std::ptr::write_unaligned(ptr as *mut DropFiles, drop_files);
+            std::ptr::copy_nonoverlapping(
+                wide_paths.as_ptr() as *const u8,
+                ptr.add(header_size),
+                data_size,
+            );
+            let _ = GlobalUnlock(hmem);
+
+            let res = SetClipboardData(CF_HDROP, hmem);
+            if res.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err("SetClipboardData(CF_HDROP) failed".to_string());
             }
 
             let _ = CloseClipboard();
@@ -362,6 +452,22 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Copies a real file or folder item to the Windows clipboard (`CF_HDROP`) so Ctrl+V pastes the file itself.
+pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty path".to_string());
+    }
+    if !std::path::Path::new(trimmed).exists() {
+        return Err("Item does not exist on disk".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win_clip::set_clipboard_files_native(&[trimmed])?;
+    }
+    Ok(())
+}
+
 /// Reads the current system clipboard UTF-8 text if available.
 pub fn get_clipboard_text() -> Option<String> {
     #[cfg(target_os = "windows")]
@@ -371,6 +477,89 @@ pub fn get_clipboard_text() -> Option<String> {
     #[cfg(not(target_os = "windows"))]
     {
         None
+    }
+}
+
+/// Starts a lightweight Windows message-only window listening for `WM_CLIPBOARDUPDATE`
+/// so Kelp captures clipboard copies in the background with zero polling CPU overhead.
+pub fn start_background_clipboard_listener() {
+    #[cfg(target_os = "windows")]
+    {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("kelp-clipboard-listener".to_string())
+                .spawn(|| {
+                    use std::ffi::c_void;
+                    use windows::core::PCWSTR;
+                    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+                    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
+                        RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+                        WINDOW_STYLE, WNDCLASSW,
+                    };
+
+                    const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn AddClipboardFormatListener(hwnd: *mut c_void) -> i32;
+                    }
+
+                    unsafe extern "system" fn wnd_proc(
+                        hwnd: HWND,
+                        msg: u32,
+                        wparam: WPARAM,
+                        lparam: LPARAM,
+                    ) -> LRESULT {
+                        if msg == WM_CLIPBOARDUPDATE {
+                            sync_system_clipboard();
+                            return LRESULT(0);
+                        }
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
+
+                    unsafe {
+                        // Seed current clipboard content once on startup
+                        sync_system_clipboard();
+
+                        let class_name: Vec<u16> = "KelpClipboardListenerClass\0"
+                            .encode_utf16()
+                            .collect();
+                        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                        let wc = WNDCLASSW {
+                            lpfnWndProc: Some(wnd_proc),
+                            hInstance: hinstance.into(),
+                            lpszClassName: PCWSTR(class_name.as_ptr()),
+                            ..Default::default()
+                        };
+                        let _ = RegisterClassW(&wc);
+
+                        if let Ok(hwnd) = CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            PCWSTR(class_name.as_ptr()),
+                            PCWSTR::null(),
+                            WINDOW_STYLE(0),
+                            0,
+                            0,
+                            0,
+                            0,
+                            HWND_MESSAGE,
+                            None,
+                            hinstance,
+                            None,
+                        ) {
+                            let _ = AddClipboardFormatListener(hwnd.0);
+                            let mut msg = MSG::default();
+                            while GetMessageW(&mut msg, hwnd, 0, 0).as_bool() {
+                                let _ = TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                    }
+                });
+        });
     }
 }
 

@@ -67,14 +67,20 @@ fn copy_and_delete_entry(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Recursively copies a directory tree.
+/// Recursively copies a directory tree, refusing to silently drop symlinks.
 fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
         if ty.is_symlink() {
-            continue;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Cannot move directory across volumes because it contains symlink '{}'",
+                    entry.path().display()
+                ),
+            ));
         }
         let target_item = dst.join(entry.file_name());
         if ty.is_dir() {

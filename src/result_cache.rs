@@ -89,11 +89,21 @@ impl ResultCache {
     }
 
     /// Inserts a query along with its matched files and final ranked results.
-    pub fn insert(&self, query: &str, files: Vec<FileMetadata>, results: Vec<SearchResult>) {
-        let query_lower = query.trim().to_ascii_lowercase();
+    pub fn insert(&self, query: &str, files: Vec<FileMetadata>, mut results: Vec<SearchResult>) {
+        let query_lower = query.trim().to_lowercase();
         if query_lower.is_empty() {
             return;
         }
+        // Strip inline base64 icon payloads before caching to keep RAM footprint tiny
+        for r in &mut results {
+            r.icon_base64 = None;
+        }
+        // Never cache overly large subsets (e.g. single-char queries matching thousands of files)
+        let bounded_files = if files.len() <= 2000 {
+            files
+        } else {
+            Vec::new()
+        };
 
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
@@ -110,7 +120,7 @@ impl ResultCache {
             }
             inner.order.push(query_lower.clone());
             inner.exact_results.insert(query_lower.clone(), results);
-            inner.subset_files.insert(query_lower, files);
+            inner.subset_files.insert(query_lower, bounded_files);
             return;
         }
 
@@ -123,7 +133,7 @@ impl ResultCache {
 
         inner.order.push(query_lower.clone());
         inner.exact_results.insert(query_lower.clone(), results);
-        inner.subset_files.insert(query_lower, files);
+        inner.subset_files.insert(query_lower, bounded_files);
     }
 
     /// Performs an exact cache lookup for backspace actions or repeated queries.
@@ -250,5 +260,13 @@ mod tests {
         // Clears properly
         cache.clear();
         assert!(cache.get_longest_prefix_subset("chro").is_none());
+    }
+
+    #[test]
+    fn test_result_cache_unicode_case_consistency() {
+        let cache = ResultCache::new();
+        let files = vec![mock_file("Café")];
+        cache.insert("CAFÉ", files, Vec::new());
+        assert!(cache.get_exact("café").is_some());
     }
 }

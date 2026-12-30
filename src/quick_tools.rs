@@ -6,8 +6,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Generates pseudo-random 64-bit values seeded by OS RandomState, system clock, and an atomic counter.
+/// Generates cryptographically strong 64-bit random values using Windows BCryptGenRandom
+/// (with a fallback hash mixer on non-Windows targets).
 fn next_random_u64() -> u64 {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002;
+        let mut buf = [0u8; 8];
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return u64::from_le_bytes(buf);
+        }
+    }
+
     let count = RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

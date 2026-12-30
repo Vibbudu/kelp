@@ -1,17 +1,32 @@
-//! Rotating file logger subscriber backed by tracing.
+//! Asynchronous, buffered rotating file logger subscriber backed by tracing.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{Event, Level, Metadata, Subscriber};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::span::{Attributes, Record};
+use tracing::{Event, Level, Metadata, Subscriber};
+
+static DEBUG_LOGGING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables verbose DEBUG/TRACE file logging at runtime.
+pub fn set_debug_logging(enabled: bool) {
+    DEBUG_LOGGING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+enum LogMessage {
+    Entry {
+        is_err_or_warn: bool,
+        channel_file: Option<&'static str>,
+        line: String,
+    },
+}
 
 pub struct FileLogger {
-    log_dir: PathBuf,
-    lock: Mutex<()>,
+    tx: SyncSender<LogMessage>,
 }
 
 impl FileLogger {
@@ -19,45 +34,124 @@ impl FileLogger {
         let log_dir = crate::utilities::get_app_data_dir().join("logs");
         let _ = fs::create_dir_all(&log_dir);
 
-        Self {
-            log_dir,
-            lock: Mutex::new(()),
-        }
-    }
+        // Bounded channel prevents unbounded memory growth under log storms
+        // while keeping hot search/UI paths completely non-blocking.
+        let (tx, rx) = mpsc::sync_channel::<LogMessage>(4096);
 
-    fn write_to_file(&self, filename: &str, content: &str) {
-        let _guard = match self.lock.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let _ = thread::Builder::new()
+            .name("kelp-logger".to_string())
+            .spawn(move || {
+                const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+                let mut writers: HashMap<&'static str, (BufWriter<File>, u64)> = HashMap::new();
+                let mut last_flush = Instant::now();
 
-        let filepath = self.log_dir.join(filename);
+                let write_line = |writers: &mut HashMap<&'static str, (BufWriter<File>, u64)>,
+                                  filename: &'static str,
+                                  line: &str,
+                                  force_flush: bool| {
+                    let filepath = log_dir.join(filename);
+                    let needs_rotate = writers
+                        .get(filename)
+                        .map(|(_, size)| *size > MAX_LOG_BYTES)
+                        .unwrap_or(false);
 
-        const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-        // Auto-rotation: if file size > 5MB, rotate it
-        if filepath.exists() {
-            if let Ok(meta) = fs::metadata(&filepath) {
-                if meta.len() > MAX_LOG_BYTES {
-                    let backup = self.log_dir.join(format!("{}.bak", filename));
-                    let _ = fs::remove_file(&backup);
-                    let _ = fs::rename(&filepath, &backup);
+                    if needs_rotate {
+                        if let Some((mut w, _)) = writers.remove(filename) {
+                            let _ = w.flush();
+                        }
+                        let backup = log_dir.join(format!("{}.bak", filename));
+                        let _ = fs::remove_file(&backup);
+                        let _ = fs::rename(&filepath, &backup);
+                    }
+
+                    if !writers.contains_key(filename) {
+                        if filepath.exists() {
+                            if let Ok(meta) = fs::metadata(&filepath) {
+                                if meta.len() > MAX_LOG_BYTES {
+                                    let backup = log_dir.join(format!("{}.bak", filename));
+                                    let _ = fs::remove_file(&backup);
+                                    let _ = fs::rename(&filepath, &backup);
+                                }
+                            }
+                        }
+                        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&filepath) {
+                            let initial_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                            writers.insert(filename, (BufWriter::with_capacity(8192, file), initial_len));
+                        }
+                    }
+
+                    if let Some((writer, size)) = writers.get_mut(filename) {
+                        let trimmed = line.trim_end();
+                        if writeln!(writer, "{}", trimmed).is_ok() {
+                            *size += (trimmed.len() + 1) as u64;
+                            if force_flush {
+                                let _ = writer.flush();
+                            }
+                        }
+                    }
+                };
+
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(LogMessage::Entry {
+                            is_err_or_warn,
+                            channel_file,
+                            line,
+                        }) => {
+                            if is_err_or_warn {
+                                write_line(&mut writers, "errors.log", &line, true);
+                            }
+                            if let Some(ch) = channel_file {
+                                write_line(&mut writers, ch, &line, is_err_or_warn);
+                            }
+                            write_line(&mut writers, "launcher.log", &line, is_err_or_warn);
+
+                            if last_flush.elapsed() >= Duration::from_millis(500) {
+                                for (writer, _) in writers.values_mut() {
+                                    let _ = writer.flush();
+                                }
+                                last_flush = Instant::now();
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            for (writer, _) in writers.values_mut() {
+                                let _ = writer.flush();
+                            }
+                            last_flush = Instant::now();
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            for (writer, _) in writers.values_mut() {
+                                let _ = writer.flush();
+                            }
+                            break;
+                        }
+                    }
                 }
-            }
-        }
+            });
 
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&filepath)
-        {
-            let _ = writeln!(file, "{}", content.trim_end());
-        }
+        Self { tx }
+    }
+}
+
+impl Default for FileLogger {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl Subscriber for FileLogger {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        let level = *metadata.level();
+        if level <= Level::WARN {
+            return true;
+        }
+        let target = metadata.target();
+        let is_internal = target.starts_with("kelp") || target.starts_with("engine");
+        if DEBUG_LOGGING_ENABLED.load(Ordering::Relaxed) {
+            is_internal || level <= Level::INFO
+        } else {
+            is_internal && level <= Level::INFO
+        }
     }
 
     fn new_span(&self, _span: &Attributes<'_>) -> tracing::span::Id {
@@ -70,6 +164,10 @@ impl Subscriber for FileLogger {
 
     fn event(&self, event: &Event<'_>) {
         let metadata = event.metadata();
+        if !self.enabled(metadata) {
+            return;
+        }
+
         let level = metadata.level();
         let target = metadata.target();
 
@@ -91,26 +189,29 @@ impl Subscriber for FileLogger {
             time_str,
             thread_name,
             target,
-            level.to_string(),
+            level,
             message
         );
 
-        // 1. Route to errors.log if ERROR or WARN
-        if *level == Level::ERROR || *level == Level::WARN {
-            self.write_to_file("errors.log", &formatted);
-        }
-
-        // 2. Route by target/module
-        if target.contains("indexer") {
-            self.write_to_file("indexer.log", &formatted);
+        let is_err_or_warn = *level == Level::ERROR || *level == Level::WARN;
+        let channel_file = if target.contains("indexer") {
+            Some("indexer.log")
         } else if target.contains("search") || target.contains("ranking") {
-            self.write_to_file("search.log", &formatted);
-        } else if target.contains("startup") || message.contains("Starting") || message.contains("initializing") {
-            self.write_to_file("startup.log", &formatted);
-        }
+            Some("search.log")
+        } else if target.contains("startup")
+            || message.contains("Starting")
+            || message.contains("initializing")
+        {
+            Some("startup.log")
+        } else {
+            None
+        };
 
-        // 3. Write all entries to launcher.log as master log
-        self.write_to_file("launcher.log", &formatted);
+        let _ = self.tx.try_send(LogMessage::Entry {
+            is_err_or_warn,
+            channel_file,
+            line: formatted,
+        });
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}
@@ -123,7 +224,9 @@ struct StringVisitor {
 
 impl StringVisitor {
     fn new() -> Self {
-        Self { result: String::new() }
+        Self {
+            result: String::new(),
+        }
     }
 }
 
@@ -131,7 +234,10 @@ impl tracing::field::Visit for StringVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
             self.result = format!("{:?}", value);
-            if self.result.len() >= 2 && self.result.starts_with('"') && self.result.ends_with('"') {
+            if self.result.len() >= 2
+                && self.result.starts_with('"')
+                && self.result.ends_with('"')
+            {
                 self.result = self.result[1..self.result.len() - 1].to_string();
             }
         }
@@ -173,8 +279,16 @@ fn format_timestamp(secs: u64) -> String {
     if month == 0 {
         month = 12;
     }
-    
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, month, day_count + 1, hour, minute, second)
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year,
+        month,
+        day_count + 1,
+        hour,
+        minute,
+        second
+    )
 }
 
 /// Global Panic Handler Setup
@@ -192,7 +306,10 @@ pub fn setup_panic_handler() {
             "Unknown panic payload"
         };
 
-        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown location".to_string());
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
         let backtrace = format!("{:?}", std::backtrace::Backtrace::force_capture());
 
         let now = SystemTime::now()
@@ -201,11 +318,7 @@ pub fn setup_panic_handler() {
             .unwrap_or(0);
         let time_str = format_timestamp(now);
 
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&filepath)
-        {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&filepath) {
             let _ = writeln!(
                 file,
                 "==================================================\n[{}] PANIC OCCURRED\nLocation: {}\nPayload: {}\nBacktrace:\n{}\n==================================================",
