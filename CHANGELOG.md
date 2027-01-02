@@ -7,11 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [2.3.0] - 2026-12-27
+## [2.4.0] - 2027-01-02
 
 ### Added
-- **Interactive Multi-Process Killer (`kill `)**: Typing `kill ` (kill + space) immediately lists running user applications (including UWP/Store apps hosted in `ApplicationFrameHost.exe`, skipping DWM-cloaked ghost windows, and displaying memory usage). Clicking or pressing `Enter` terminates the app, waits for OS teardown, keeps Kelp open & focused, and live-refreshes the remaining process list so you can close multiple apps in a row.
-- **Single-Instance Wake & Manual Launch Show**: Launching `kelp.exe` while already running wakes and shows the existing window via a named Win32 event instead of exiting silently; autostart uses `--background` to stay quietly in the tray while manual launch opens Kelp right away.
+- **Interactive Multi-Process Killer (`kill `)**: Typing `kill ` (kill + space) immediately lists running user apps (including UWP/Store apps hosted in `ApplicationFrameHost.exe`, skipping DWM-cloaked ghost windows, and showing memory usage). Clicking or pressing `Enter` closes the app, waits for exit, keeps Kelp open and focused, and refreshes the list so you can close multiple apps in a row.
+- **Single-Instance Wake**: Launching `kelp.exe` while already running wakes and focuses the existing window via a named Win32 event. Autostart passes `--background` to stay quietly in the tray.
+- **Keyboard Tab Switching**: `Ctrl + Tab` / `Ctrl + Shift + Tab` cycles result filter tabs.
+
+### Changed
+- **SoA Search Engine**: Switched to Structure-of-Arrays hot arrays (`name_masks`, `path_masks`, `ext_hashes`, `stem_lens`, `file_types`, `path_depths`, `is_system_app`) with flat string arenas, direct ASCII `&[u8]` fuzzy/typo matching, and L1 top-K score compaction (`~0.10ms` typical / `1.12ms` worst-case 1-char scan across 50,000 files).
+- **In-Place DOM Reconciliation**: Result rows update in place without detaching matching elements, preventing dropped clicks while typing.
+- **Cargo `target/` Watcher Pruning**: Added `is_inside_cargo_target()` to `should_exclude_path` and filtered web-link `shell:AppsFolder\https://...` entries from UWP discovery.
+
+### Fixed
+- **Zero-Flash Open & Dismiss**: Replaced the default white Win32 class brush (`GCLP_HBRBACKGROUND` → `#171718`), set `WEBVIEW2_DEFAULT_BACKGROUND_COLOR=FF171718`, disabled DWM shrink transitions (`DWMWA_TRANSITIONS_FORCEDISABLED`), hid the parent `HWND` before detaching WebView2, and removed the 115ms hide delay.
+- **Reliable App & UWP Launching**: Added STA COM initialization (`ComStaGuard`), `AllowSetForegroundWindow(ASFW_ANY)`, native `IApplicationActivationManager::ActivateApplication` for UWP/MSIX apps, proper `lpDirectory` for standalone `.exe` apps, checked `ShellExecuteExW` with automatic UAC retry, `.lnk`/`CreateProcess` fallbacks, and error toasts.
+- **Search Results Not Showing After Hide/Show**: Removed `requestAnimationFrame` gating on search input and window resize, synced `webview.set_visible()` + `webview.focus()`, added a 1px DirectComposition resize pulse on show, and fell back to `All` when a stale tab hides matches.
+
+---
+
+## [2.3.0] - 2026-12-30
+
+### Added
 - **Project Root Auto-Discovery & Migration**: Automatically discovers non-system top-level project folders on the system drive (e.g. `C:\Antigravity_projects`, `C:\Projects`, `C:\dev`) alongside OneDrive and user profile directories, and merges them cleanly via `config_version = 3` migration without overwriting user exclusions.
 - **Developer & Quality-of-Life Actions**: Added **Open in Terminal** (Windows Terminal `wt.exe` with PowerShell fallback), **Open in Code** (`code`), `Shift + Enter` to reveal in File Explorer, `Ctrl + Enter` to open folders in Terminal or run apps as Administrator, direct Windows path navigation (`C:\...`, `%APPDATA%`, `~\...`), and smart **Recent** Home cards when no items are pinned.
 - **Native Windows 11 DWM Shadows & Corners**: Switched from transparent CSS shadow gutters to native Windows 11 DWM rounded corners (`DWMWCP_ROUND`), dark border/caption styling, and hardware-accelerated window shadows.
@@ -26,8 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Single-Instance Guard & Per-Monitor V2 DPI**: Prevents duplicate processes, centers accurately across mixed-DPI monitors (`GetDpiForMonitor`), and clamps window height to the active work area.
 
 ### Changed
-- **Fused SoA Search Engine & Physics-Limit Optimization**: Replaced AoS entry scanning with Structure-of-Arrays (`name_masks`, `path_masks`, `ext_hashes`, `stem_lens`, `file_types`, `path_depths`, `is_system_app`) and flat contiguous string arenas, direct ASCII `&[u8]` fuzzy/typo matching, and L1-resident top-K score compaction with deferred `FileMetadata` materialization (`~0.10ms` typical / `1.1ms` worst-case 1-char scan across 50,000 files).
-- **Backend Performance & Efficiency Overhaul**: Added parallel multi-threaded root indexing with incremental `(mtime, size)` delta skipping, smart Cargo `target` pruning in both WalkDir and `FileWatcher`, SQLite `mmap_size`/`cache_size`/`temp_store=MEMORY` tuning, O(1) watcher index updates, live indexing status updates, true in-place keyed DOM reconciliation (zero dropped clicks), and direct zero-stall search dispatch.
+- **Backend Performance & Efficiency Overhaul**: Added parallel multi-threaded root indexing with incremental `(mtime, size)` delta skipping, smart Cargo `target` pruning, SQLite `mmap_size`/`cache_size`/`temp_store=MEMORY` tuning, O(1) watcher index updates, and live indexing status updates.
 - **Minimal UI Cleanup**: Trimmed filler placeholder text, removed redundant hint copy and cluttered footer badges, and preserved search query, results, tab, selection, and scroll position when stepping back (`←`/`Backspace`) out of folders.
 - **Unified Neutral Dark UI**: Removed multi-theme switching and standardized on a single minimal, high-contrast dark neutral interface with crisp inline monochrome SVG icons and clean pill switches.
 - **Async Custom Protocol for Icons & Previews**: Replaced inline base64 icon payloads in IPC JSON with `kelp://localhost/icon` and `kelp://localhost/thumb`, eliminating search jank and reducing cache memory usage.
@@ -35,9 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Non-Blocking Rotating Logger**: Replaced synchronous per-event disk writes with a bounded background writer channel gated by `debug_logging`.
 
 ### Fixed
-- **Zero-Flash Smooth Dismiss & Open**: Replaced Win32 default white class brush (`GCLP_HBRBACKGROUND` → `#171718`), set `WEBVIEW2_DEFAULT_BACKGROUND_COLOR=FF171718`, disabled harsh Windows 11 DWM close/open shrink transitions (`DWMWA_TRANSITIONS_FORCEDISABLED`), reordered hide to dismiss the host `HWND` before detaching WebView2, and removed the 115ms hide lag so `Alt+Space` / `Esc` is completely flash-free.
-- **Reliable App & UWP Launching**: Added STA COM initialization (`CoInitializeEx`) on launch threads, `AllowSetForegroundWindow(ASFW_ANY)`, native `IApplicationActivationManager::ActivateApplication` for UWP/MSIX Store apps (e.g. Windows Terminal), proper working directory (`lpDirectory`) for standalone `.exe` apps (e.g. `Monolith.exe`, `VantaTerminal.exe`), `ShellExecuteExW` error checking with automatic UAC `ERROR_ELEVATION_REQUIRED` retry, `.lnk`/`CreateProcess` fallbacks, and user-visible error toasts instead of silent failures.
-- **Search Results Not Appearing / WebView2 Stall After Hide/Show**: Removed `requestAnimationFrame` gating from search input and window resizing (which could stall when Chromium paused `rAF` on hidden WebView2 windows), synchronized `webview.set_visible()` + `webview.focus()` (`MoveFocus`), added a 1px DirectComposition resize pulse on show, switched to `results` view before measuring window height, and added automatic fallback to the `All` tab when a stale filter tab would otherwise hide live matches.
 - **Invisible-but-Clickable Launch Bug**: Window now stays hidden until WebView2 signals `Ready`, tracks generation-stamped `show_gen` tokens to ignore stale `hide_window` IPCs, suppresses spurious Windows blur events for 320ms after showing, forces a DWM/GDI repaint (`RedrawWindow`), removes problematic `will-change` compositor layer hints, and defaults `#launcher` to visible `opacity: 1`.
 - **Folder Browser `←` Navigation**: Pressing `ArrowLeft` when browsing folders (with an empty filter or cursor at start) now cleanly steps back up the folder hierarchy.
 - **Settings Visual Glitches**: Fixed `+ Pin Folder` button wrapping onto two lines (`white-space: nowrap; flex-shrink: 0`) and widened the website shortcut `Alias` input in a CSS Grid layout so placeholders no longer clip.

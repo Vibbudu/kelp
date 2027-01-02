@@ -20,7 +20,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-2.3.0-18181b?style=flat-square" alt="Version 2.3.0" />
+    <img src="https://img.shields.io/badge/version-2.4.0-18181b?style=flat-square" alt="Version 2.4.0" />
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-18181b?style=flat-square" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square" alt="MIT License" />
   </p>

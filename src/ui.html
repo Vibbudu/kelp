@@ -2101,7 +2101,7 @@
           <!-- System Diagnostics -->
           <div class="settings-pane" data-pane="info">
             <div class="info-table">
-              <div class="info-row"><span class="info-key">Version</span><span class="info-val" id="info-version">Kelp 2.3.0</span></div>
+              <div class="info-row"><span class="info-key">Version</span><span class="info-val" id="info-version">Kelp 2.4.0</span></div>
               <div class="info-row"><span class="info-key">Indexed Items</span><span class="info-val" id="info-files">—</span></div>
               <div class="info-row"><span class="info-key">Memory Usage</span><span class="info-val" id="info-memory">—</span></div>
               <div class="info-row"><span class="info-key">Global Hotkey</span><span class="info-val" id="info-hotkey">Alt+Space</span></div>
@@ -2123,7 +2123,7 @@
             <div class="onb-brand">
               <span class="onb-logo-mark" id="onb-logo-mark"></span>
               <span class="onb-brand-name">Kelp</span>
-              <span class="onb-version" id="onb-version">v2.3.0</span>
+              <span class="onb-version" id="onb-version">v2.4.0</span>
             </div>
             <h1 class="onb-title">Fast, quiet search for Windows.</h1>
             <p class="onb-sub">
@@ -3693,7 +3693,7 @@
 
   function populateInfoPane() {
     const s = state.stats || {};
-    document.getElementById('info-version').textContent = 'Kelp ' + (s.version || '2.3.0');
+    document.getElementById('info-version').textContent = 'Kelp ' + (s.version || '2.4.0');
     if (s.version) document.getElementById('onb-version').textContent = 'v' + s.version;
     document.getElementById('info-files').textContent =
       (s.total_files != null ? Number(s.total_files).toLocaleString() + ' items' : '—') +
