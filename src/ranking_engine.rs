@@ -85,23 +85,91 @@ impl RankingSignal for NameLengthSignal {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring check.
+#[inline]
+pub fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+/// Zero-allocation ASCII case-insensitive suffix check.
+#[inline]
+pub fn ends_with_ascii_ignore_case(haystack: &str, suffix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix_lower.as_bytes();
+    if s.len() > h.len() {
+        return false;
+    }
+    h[h.len() - s.len()..]
+        .iter()
+        .zip(s.iter())
+        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
+/// Shared single-source-of-truth check for built-in Windows system apps.
+#[inline]
+pub fn is_system_app_path(path: &str, file_type: FileType) -> bool {
+    if file_type != FileType::Application {
+        return false;
+    }
+    contains_ascii_ignore_case(path, "\\windows\\")
+        || ends_with_ascii_ignore_case(path, "explorer.exe")
+        || ends_with_ascii_ignore_case(path, "calc.exe")
+        || ends_with_ascii_ignore_case(path, "notepad.exe")
+        || ends_with_ascii_ignore_case(path, "cmd.exe")
+        || ends_with_ascii_ignore_case(path, "powershell.exe")
+}
+
+/// Precomputes path separator depth (clamped to u8) without UTF-8 char decoding.
+#[inline]
+pub fn compute_path_depth(path: &str) -> u8 {
+    path.bytes()
+        .filter(|&b| b == b'\\' || b == b'/')
+        .count()
+        .min(255) as u8
+}
+
+/// Exact static ranking score matching `RankingEngine::default_config` (all signals except HistorySignal).
+#[inline]
+pub fn compute_static_rank_score(
+    base_score: f64,
+    file_type: FileType,
+    path_depth: u8,
+    name_len: usize,
+    is_sys_app: bool,
+) -> f64 {
+    let cat = match file_type {
+        FileType::Application => 0.30,
+        FileType::Shortcut => 0.25,
+        FileType::Folder => 0.05,
+        FileType::File => 0.00,
+    };
+    let short_path = 0.10 * (1.0 - (path_depth as f64 / 10.0).min(1.0));
+    let name_bonus = 0.05 * (1.0 - (name_len as f64 / 60.0).min(1.0));
+    let sys_bonus = if is_sys_app { 0.05 } else { 0.0 };
+    (base_score * 1.5) + cat + short_path + name_bonus + sys_bonus
+}
+
 /// Evaluates system application status to boost built-in apps and terminal utilities
 pub struct SystemAppSignal;
 impl RankingSignal for SystemAppSignal {
     fn score(&self, result: &SearchResult, _query: &SearchQuery) -> f64 {
-        if result.metadata.file_type == FileType::Application {
-            let path_lower = result.metadata.full_path.to_lowercase();
-            if path_lower.contains("\\windows\\")
-                || path_lower.ends_with("explorer.exe")
-                || path_lower.ends_with("calc.exe")
-                || path_lower.ends_with("notepad.exe")
-                || path_lower.ends_with("cmd.exe")
-                || path_lower.ends_with("powershell.exe")
-            {
-                return 0.05;
-            }
+        if is_system_app_path(&result.metadata.full_path, result.metadata.file_type) {
+            0.05
+        } else {
+            0.0
         }
-        0.0
     }
 }
 
@@ -118,7 +186,7 @@ fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
-fn compute_history_boost(count: i64, last_time: i64, now: i64) -> f64 {
+pub fn compute_history_boost(count: i64, last_time: i64, now: i64) -> f64 {
     let f = ((count as f64).min(10.0) + 1.0).ln() / (11.0f64).ln();
     let diff = (now - last_time).max(0) as f64;
     let r = 1.0 / (1.0 + diff / 86400.0);
@@ -193,8 +261,13 @@ impl RankingEngine {
         }
     }
 
+    /// Exposes the underlying learning engine for zero-allocation SoA pre-ranking.
+    pub fn learning(&self) -> Option<&Arc<LearningEngine>> {
+        self.learning.as_ref()
+    }
+
     #[inline]
-    fn cmp_results(a: &SearchResult, b: &SearchResult) -> std::cmp::Ordering {
+    pub fn cmp_results(a: &SearchResult, b: &SearchResult) -> std::cmp::Ordering {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)

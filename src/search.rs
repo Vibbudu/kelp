@@ -26,6 +26,20 @@ pub fn compute_alnum_mask(s: &str) -> u64 {
     mask
 }
 
+/// Fast 32-bit FNV-1a hash of an extension normalized to ASCII lowercase (0 for empty extension).
+#[inline]
+pub fn compute_ext_hash(ext: &str) -> u32 {
+    if ext.is_empty() {
+        return 0;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    for b in ext.bytes() {
+        h ^= b.to_ascii_lowercase() as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 /// Pre-prepared query context computed once per search instead of once per file.
 pub struct PreparedQuery<'a> {
     pub query: &'a SearchQuery,
@@ -34,6 +48,10 @@ pub struct PreparedQuery<'a> {
     pub term_mask: u64,
     pub raw_mask: u64,
     pub term_char_len: usize,
+    pub raw_char_len: usize,
+    pub max_typo_bits: u32,
+    pub ext_hash: Option<u32>,
+    pub semantic_ext_hashes: Vec<u32>,
     pub terms_lower: Vec<String>,
     pub has_path_hint: bool,
 }
@@ -45,6 +63,20 @@ impl<'a> PreparedQuery<'a> {
         let term_mask = compute_alnum_mask(&term_lower);
         let raw_mask = compute_alnum_mask(&raw_lower);
         let term_char_len = term_lower.chars().count();
+        let raw_char_len = raw_lower.chars().count();
+        let max_typo_bits = if term_char_len < 3 {
+            0
+        } else if term_char_len <= 5 {
+            1
+        } else {
+            2
+        };
+        let ext_hash = query.extension_filter.as_deref().map(compute_ext_hash);
+        let semantic_ext_hashes = query
+            .semantic_extensions
+            .as_ref()
+            .map(|exts| exts.iter().map(|e| compute_ext_hash(e)).collect())
+            .unwrap_or_default();
         let terms_lower = query
             .terms
             .iter()
@@ -60,67 +92,65 @@ impl<'a> PreparedQuery<'a> {
             term_mask,
             raw_mask,
             term_char_len,
+            raw_char_len,
+            max_typo_bits,
+            ext_hash,
+            semantic_ext_hashes,
             terms_lower,
             has_path_hint,
         }
     }
 }
 
-/// Fast path matching against precomputed index entry fields (`name_lower`, `parent_lower`, `name_mask`, `path_mask`)
-/// using reusable scratch buffers so scanning 100,000+ files performs zero per-candidate heap allocations.
-pub fn match_precomputed(
-    file: &FileMetadata,
+/// Zero-allocation slice matcher for Structure-of-Arrays (SoA) scanning with precomputed stem length.
+/// Never reads or clones `FileMetadata` — returns `(base_score, match_type)` directly on the stack.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn match_slices_with_stem(
+    name_orig: &str,
     name_lower: &str,
+    stem_end_lower: usize,
     parent_lower: &str,
+    ext_hash: u32,
+    file_type: FileType,
     name_mask: u64,
     path_mask: u64,
     pq: &PreparedQuery<'_>,
     scratch: &mut SearchScratch,
-) -> Option<SearchResult> {
+) -> Option<(f64, &'static str)> {
     let query = pq.query;
 
-    // 1. Check extension filter if present
-    if let Some(ref ext_filter) = query.extension_filter {
-        if !file.extension.eq_ignore_ascii_case(ext_filter) {
+    // 1. 1-cycle integer extension filter if present
+    if let Some(target_ext_hash) = pq.ext_hash {
+        if ext_hash != target_ext_hash {
             return None;
         }
         if query.terms.is_empty() {
-            return Some(SearchResult {
-                metadata: file.clone(),
-                score: 1.0,
-                match_type: "Extension".to_string(),
-                icon_base64: None,
-            });
+            return Some((1.0, "Extension"));
         }
     }
 
-    // 1b. Check semantic category filter if present (e.g. "image", "pdf", "music", "excel")
-    if let Some(ref semantic_exts) = query.semantic_extensions {
-        let matches_cat = semantic_exts
-            .iter()
-            .any(|ext| ext.eq_ignore_ascii_case(&file.extension));
+    // 1b. 1-cycle semantic category extension filter if present
+    if !pq.semantic_ext_hashes.is_empty() {
+        let matches_cat = ext_hash != 0 && pq.semantic_ext_hashes.contains(&ext_hash);
         if query.terms.is_empty() {
             if matches_cat {
-                return Some(SearchResult {
-                    metadata: file.clone(),
-                    score: 0.95,
-                    match_type: "SemanticCategory".to_string(),
-                    icon_base64: None,
-                });
+                return Some((0.95, "SemanticCategory"));
             }
             if matches!(
-                file.file_type,
+                file_type,
                 FileType::Application | FileType::Shortcut | FileType::Folder
             ) && !query.raw.is_empty()
             {
-                return match_name_fast(
-                    file,
+                return match_name_slices(
+                    name_orig,
                     name_lower,
+                    stem_end_lower,
                     name_mask,
                     &query.raw,
                     &pq.raw_lower,
                     pq.raw_mask,
-                    pq.raw_lower.chars().count(),
+                    pq.raw_char_len,
                     scratch,
                 );
             }
@@ -141,9 +171,10 @@ pub fn match_precomputed(
         return None;
     }
 
-    if let Some(res) = match_name_fast(
-        file,
+    if let Some(res) = match_name_slices(
+        name_orig,
         name_lower,
+        stem_end_lower,
         name_mask,
         &query.term_string,
         &pq.term_lower,
@@ -161,16 +192,74 @@ pub fn match_precomputed(
             .iter()
             .all(|t| name_lower.contains(t.as_str()) || parent_lower.contains(t.as_str()));
         if all_match {
-            return Some(SearchResult {
-                metadata: file.clone(),
-                score: 0.45,
-                match_type: "Path".to_string(),
-                icon_base64: None,
-            });
+            return Some((0.45, "Path"));
         }
     }
 
     None
+}
+
+/// Zero-allocation slice matcher for Structure-of-Arrays (SoA) scanning.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn match_slices(
+    name_orig: &str,
+    name_lower: &str,
+    parent_lower: &str,
+    ext_hash: u32,
+    file_type: FileType,
+    name_mask: u64,
+    path_mask: u64,
+    pq: &PreparedQuery<'_>,
+    scratch: &mut SearchScratch,
+) -> Option<(f64, &'static str)> {
+    let stem_end_lower = match name_lower.rfind('.') {
+        Some(dot_idx) if dot_idx > 0 => dot_idx,
+        _ => name_lower.len(),
+    };
+    match_slices_with_stem(
+        name_orig,
+        name_lower,
+        stem_end_lower,
+        parent_lower,
+        ext_hash,
+        file_type,
+        name_mask,
+        path_mask,
+        pq,
+        scratch,
+    )
+}
+
+/// Fast path matching against precomputed index entry fields (`name_lower`, `parent_lower`, `name_mask`, `path_mask`)
+/// using reusable scratch buffers.
+pub fn match_precomputed(
+    file: &FileMetadata,
+    name_lower: &str,
+    parent_lower: &str,
+    name_mask: u64,
+    path_mask: u64,
+    pq: &PreparedQuery<'_>,
+    scratch: &mut SearchScratch,
+) -> Option<SearchResult> {
+    let ext_hash = compute_ext_hash(&file.extension);
+    match_slices(
+        &file.name,
+        name_lower,
+        parent_lower,
+        ext_hash,
+        file.file_type,
+        name_mask,
+        path_mask,
+        pq,
+        scratch,
+    )
+    .map(|(score, match_type)| SearchResult {
+        metadata: file.clone(),
+        score,
+        match_type: match_type.to_string(),
+        icon_base64: None,
+    })
 }
 
 /// Matches a single file against the search query, returning a `SearchResult` if it matches.
@@ -193,41 +282,35 @@ pub fn match_file(file: &FileMetadata, query: &SearchQuery) -> Option<SearchResu
 }
 
 #[allow(clippy::too_many_arguments)]
-fn match_name_fast(
-    file: &FileMetadata,
+fn match_name_slices(
+    name: &str,
     name_lower: &str,
+    stem_end_lower: usize,
     name_mask: u64,
     search_term: &str,
     term_lower: &str,
     term_mask: u64,
     term_char_len: usize,
     scratch: &mut SearchScratch,
-) -> Option<SearchResult> {
+) -> Option<(f64, &'static str)> {
     let missing_bits = (term_mask & !name_mask).count_ones();
 
     // Fast path: all ASCII alphanumeric characters of query exist in target filename
     if missing_bits == 0 {
-        let name = &file.name;
-        let stem_end_orig = match name.rfind('.') {
-            Some(dot_idx) if dot_idx > 0 => dot_idx,
-            _ => name.len(),
+        let lower_stem = &name_lower[..stem_end_lower];
+        let has_distinct_stem = stem_end_lower != name_lower.len();
+        let stem_end_orig = if name.len() == name_lower.len() {
+            stem_end_lower
+        } else {
+            match name.rfind('.') {
+                Some(dot_idx) if dot_idx > 0 => dot_idx,
+                _ => name.len(),
+            }
         };
         let name_without_ext = &name[..stem_end_orig];
-        let has_distinct_stem = stem_end_orig != name.len();
-
-        let stem_end_lower = match name_lower.rfind('.') {
-            Some(dot_idx) if dot_idx > 0 => dot_idx,
-            _ => name_lower.len(),
-        };
-        let lower_stem = &name_lower[..stem_end_lower];
 
         if name_lower == term_lower || (has_distinct_stem && lower_stem == term_lower) {
-            return Some(SearchResult {
-                metadata: file.clone(),
-                score: 1.0,
-                match_type: "Exact".to_string(),
-                icon_base64: None,
-            });
+            return Some((1.0, "Exact"));
         }
 
         let stem_prefix = has_distinct_stem && lower_stem.starts_with(term_lower);
@@ -244,23 +327,13 @@ fn match_name_fast(
                 1.0
             };
             let score = 0.80 + 0.09 * ratio.min(1.0);
-            return Some(SearchResult {
-                metadata: file.clone(),
-                score,
-                match_type: "Prefix".to_string(),
-                icon_base64: None,
-            });
+            return Some((score, "Prefix"));
         }
 
         if is_acronym_match(name, search_term)
             || (has_distinct_stem && is_acronym_match(name_without_ext, search_term))
         {
-            return Some(SearchResult {
-                metadata: file.clone(),
-                score: 0.75,
-                match_type: "Acronym".to_string(),
-                icon_base64: None,
-            });
+            return Some((0.75, "Acronym"));
         }
 
         let stem_contains = has_distinct_stem && lower_stem.contains(term_lower);
@@ -277,33 +350,18 @@ fn match_name_fast(
                 1.0
             };
             let score = 0.50 + 0.09 * ratio.min(1.0);
-            return Some(SearchResult {
-                metadata: file.clone(),
-                score,
-                match_type: "Contains".to_string(),
-                icon_base64: None,
-            });
+            return Some((score, "Contains"));
         }
 
         if let Some(fuzzy_score) = compute_fuzzy_match(name_without_ext, search_term, scratch) {
             let score = 0.30 + 0.19 * (fuzzy_score / 0.90).min(1.0);
-            return Some(SearchResult {
-                metadata: file.clone(),
-                score,
-                match_type: "Fuzzy".to_string(),
-                icon_base64: None,
-            });
+            return Some((score, "Fuzzy"));
         }
 
         if has_distinct_stem {
             if let Some(fuzzy_score) = compute_fuzzy_match(name, search_term, scratch) {
                 let score = 0.30 + 0.19 * (fuzzy_score / 0.90).min(1.0);
-                return Some(SearchResult {
-                    metadata: file.clone(),
-                    score,
-                    match_type: "Fuzzy".to_string(),
-                    icon_base64: None,
-                });
+                return Some((score, "Fuzzy"));
             }
         }
     }
@@ -321,12 +379,7 @@ fn match_name_fast(
                 || (stem_end_lower != name_lower.len()
                     && is_typo_match_lower(name_lower, term_lower, term_char_len, scratch))
             {
-                return Some(SearchResult {
-                    metadata: file.clone(),
-                    score: 0.20,
-                    match_type: "Typo".to_string(),
-                    icon_base64: None,
-                });
+                return Some((0.20, "Typo"));
             }
         }
     }
@@ -389,10 +442,133 @@ fn alnum_bit(b: u8) -> Option<u64> {
     }
 }
 
+#[inline]
+fn is_ascii_word_delimiter(b: u8) -> bool {
+    b == b' ' || b == b'_' || b == b'-' || b == b'.' || b == b'\t'
+}
+
+/// Direct ASCII byte-slice fuzzy matcher (zero UTF-8 decoding, 4x denser cache footprint).
+fn compute_fuzzy_match_ascii(target: &[u8], query: &[u8], scratch: &mut SearchScratch) -> Option<f64> {
+    let q_len = query.len();
+    let t_len = target.len();
+    if q_len == 0 || t_len == 0 || q_len > t_len {
+        return None;
+    }
+
+    // Fast sequential subsequence gate before DP
+    let mut t_idx = 0;
+    let mut q_idx = 0;
+    while q_idx < q_len && t_idx < t_len {
+        if query[q_idx].to_ascii_lowercase() == target[t_idx].to_ascii_lowercase() {
+            q_idx += 1;
+        }
+        t_idx += 1;
+    }
+    if q_idx != q_len {
+        return None;
+    }
+
+    scratch.boundary_bonus.clear();
+    scratch.boundary_bonus.resize(t_len, 0.0);
+    for j in 0..t_len {
+        if j == 0 {
+            scratch.boundary_bonus[j] = 10.0;
+        } else {
+            let prev = target[j - 1];
+            if is_ascii_word_delimiter(prev) {
+                scratch.boundary_bonus[j] = 10.0;
+            } else if prev.is_ascii_lowercase() && target[j].is_ascii_uppercase() {
+                scratch.boundary_bonus[j] = 8.0;
+            }
+        }
+    }
+
+    scratch.prev_row.clear();
+    scratch.prev_row.resize(t_len, f64::MIN);
+    scratch.curr_row.clear();
+    scratch.curr_row.resize(t_len, f64::MIN);
+
+    let q0 = query[0];
+    let q0_lower = q0.to_ascii_lowercase();
+    for j in 0..t_len {
+        if q0_lower == target[j].to_ascii_lowercase() {
+            let mut score = 5.0 + scratch.boundary_bonus[j] - (j as f64) * 0.5;
+            if q0 == target[j] {
+                score += 2.0;
+            }
+            scratch.prev_row[j] = score;
+        }
+    }
+
+    for &q_byte in &query[1..] {
+        scratch.curr_row.fill(f64::MIN);
+        let q_lower = q_byte.to_ascii_lowercase();
+        let mut best_gapped = f64::MIN;
+
+        for j in 1..t_len {
+            if j >= 2 {
+                let candidate_k = scratch.prev_row[j - 2];
+                if candidate_k > f64::MIN {
+                    let val = candidate_k + (j - 2) as f64;
+                    if val > best_gapped {
+                        best_gapped = val;
+                    }
+                }
+            }
+
+            if q_lower == target[j].to_ascii_lowercase() {
+                let mut best_prev = f64::MIN;
+
+                let consec = scratch.prev_row[j - 1];
+                if consec > f64::MIN {
+                    best_prev = consec + 15.0;
+                }
+
+                if best_gapped > f64::MIN {
+                    let gapped_score = best_gapped - (j - 1) as f64;
+                    if gapped_score > best_prev {
+                        best_prev = gapped_score;
+                    }
+                }
+
+                if best_prev > f64::MIN {
+                    let mut score = best_prev + 5.0 + scratch.boundary_bonus[j];
+                    if q_byte == target[j] {
+                        score += 2.0;
+                    }
+                    scratch.curr_row[j] = score;
+                }
+            }
+        }
+        std::mem::swap(&mut scratch.prev_row, &mut scratch.curr_row);
+    }
+
+    let mut max_raw_score = f64::MIN;
+    for &val in &scratch.prev_row {
+        if val > max_raw_score {
+            max_raw_score = val;
+        }
+    }
+
+    if max_raw_score <= f64::MIN {
+        return None;
+    }
+
+    max_raw_score -= (t_len as f64) * 0.05;
+    let max_possible = (q_len as f64) * 32.0;
+    let normalized = (max_raw_score / max_possible).clamp(0.01, 0.90);
+
+    Some(normalized)
+}
+
 /// Fuzzy Match using reusable scratch buffers (zero heap allocations per candidate).
 fn compute_fuzzy_match(target: &str, query: &str, scratch: &mut SearchScratch) -> Option<f64> {
     if query.is_empty() || target.is_empty() {
         return None;
+    }
+
+    if target.is_ascii() && query.is_ascii() {
+        return compute_fuzzy_match_ascii(target.as_bytes(), query.as_bytes(), scratch);
     }
 
     scratch.target_chars.clear();
@@ -514,7 +690,7 @@ fn compute_fuzzy_match(target: &str, query: &str, scratch: &mut SearchScratch) -
     Some(normalized)
 }
 
-/// Zero-allocation typo match operating on pre-lowercased slices.
+/// Zero-allocation typo match operating on pre-lowercased slices (with fast ASCII byte path).
 fn is_typo_match_lower(
     target_lower: &str,
     query_lower: &str,
@@ -525,6 +701,33 @@ fn is_typo_match_lower(
         return false;
     }
     let max_distance = if q_len <= 5 { 1 } else { 2 };
+
+    // Fast ASCII byte path: avoids Vec<char> decoding completely for 99.9% of filenames
+    if target_lower.is_ascii() && query_lower.is_ascii() {
+        let q_bytes = query_lower.as_bytes();
+        let qb_len = q_bytes.len();
+        let min_w = qb_len.saturating_sub(max_distance);
+        let max_w = qb_len + max_distance;
+        scratch.lev_prev.clear();
+        scratch.lev_prev.resize(qb_len + 1, 0);
+        scratch.lev_curr.clear();
+        scratch.lev_curr.resize(qb_len + 1, 0);
+
+        for word in target_lower.as_bytes().split(|&b| is_ascii_word_delimiter(b)) {
+            if word.len() >= min_w && word.len() <= max_w {
+                let dist = levenshtein_bytes(
+                    word,
+                    q_bytes,
+                    &mut scratch.lev_prev,
+                    &mut scratch.lev_curr,
+                );
+                if dist <= max_distance {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     scratch.q_typo_chars.clear();
     scratch.q_typo_chars.extend(query_lower.chars());
@@ -551,6 +754,26 @@ fn is_typo_match_lower(
     }
 
     false
+}
+
+#[inline]
+fn levenshtein_bytes(v1: &[u8], v2: &[u8], prev: &mut [usize], curr: &mut [usize]) -> usize {
+    for (j, slot) in prev.iter_mut().enumerate() {
+        *slot = j;
+    }
+
+    for (i, &c1) in v1.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &c2) in v2.iter().enumerate() {
+            let cost = usize::from(c1 != c2);
+            curr[j + 1] = (curr[j] + 1)
+                .min(prev[j + 1] + 1)
+                .min(prev[j] + cost);
+        }
+        prev.copy_from_slice(curr);
+    }
+
+    prev[v2.len()]
 }
 
 #[cfg(test)]
