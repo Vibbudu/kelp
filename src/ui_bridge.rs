@@ -305,16 +305,18 @@ impl UIBridge {
             return Some((Vec::new(), 0.0, 0.0));
         }
 
+        let lower_start = raw_query.trim_start().to_lowercase();
         let lower = trimmed.to_lowercase();
 
-        // 0a. Process Killer Command Workflow ("kill" or "kill <app>")
-        if lower == "kill" {
+        // 0a. Process Killer Command Workflow ("kill", "kill ", or "kill <app>")
+        // Check `lower_start` BEFORE trimming trailing whitespace so "kill " immediately lists running apps!
+        if lower_start == "kill" {
             let results = vec![SearchResult {
                 metadata: crate::models::FileMetadata {
                     id: None,
                     name: "Kill Process".to_string(),
                     extension: String::new(),
-                    parent_folder: "Type 'kill <app>' to search and terminate running apps".to_string(),
+                    parent_folder: "Press Space or Enter to list running applications".to_string(),
                     full_path: "kill_cmd_hint".to_string(),
                     modified_date: 0,
                     size: 0,
@@ -325,7 +327,7 @@ impl UIBridge {
                 icon_base64: None,
             }];
             return Some((results, 0.0, 0.0));
-        } else if let Some(target_raw) = lower.strip_prefix("kill ") {
+        } else if let Some(target_raw) = lower_start.strip_prefix("kill ") {
             let target = target_raw.trim();
             let procs = crate::process::get_running_user_applications();
             let mut results = Vec::new();
@@ -333,10 +335,9 @@ impl UIBridge {
                 if is_cancelled() {
                     return None;
                 }
-                if target.is_empty()
-                    || p.name.to_lowercase().contains(target)
-                    || p.title.to_lowercase().contains(target)
-                {
+                let name_l = p.name.to_lowercase();
+                let title_l = p.title.to_lowercase();
+                if target.is_empty() || name_l.contains(target) || title_l.contains(target) {
                     let icon_base64 = if include_inline_icons {
                         p.exe_path
                             .as_deref()
@@ -344,15 +345,34 @@ impl UIBridge {
                     } else {
                         None
                     };
+                    let stem = p
+                        .name
+                        .strip_suffix(".exe")
+                        .or_else(|| p.name.strip_suffix(".EXE"))
+                        .unwrap_or(&p.name);
+                    let display_name = if let Some(first) = stem.chars().next() {
+                        if first.is_ascii_lowercase() {
+                            format!("{}{}", first.to_ascii_uppercase(), &stem[first.len_utf8()..])
+                        } else {
+                            stem.to_string()
+                        }
+                    } else {
+                        p.name.clone()
+                    };
+                    let mem_str = if p.memory_bytes >= 1024 * 1024 {
+                        format!(" · {} MB", p.memory_bytes / (1024 * 1024))
+                    } else {
+                        String::new()
+                    };
                     results.push(SearchResult {
                         metadata: crate::models::FileMetadata {
                             id: None,
-                            name: format!("{} (PID: {})", p.name, p.pid),
+                            name: display_name,
                             extension: p.exe_path.unwrap_or_default(),
-                            parent_folder: format!("{} — Terminate Application", p.title),
+                            parent_folder: format!("{} · PID {}{}", p.title, p.pid, mem_str),
                             full_path: format!("kill://{}", p.pid),
                             modified_date: 0,
-                            size: 0,
+                            size: p.memory_bytes as i64,
                             file_type: crate::models::FileType::Application,
                         },
                         score: 1.0,
@@ -361,7 +381,28 @@ impl UIBridge {
                     });
                 }
             }
-            results.truncate(20);
+            if results.is_empty() {
+                results.push(SearchResult {
+                    metadata: crate::models::FileMetadata {
+                        id: None,
+                        name: if target.is_empty() {
+                            "No running applications".to_string()
+                        } else {
+                            format!("No running app matching \"{}\"", target)
+                        },
+                        extension: String::new(),
+                        parent_folder: "Process Killer • All matching apps closed".to_string(),
+                        full_path: "kill_cmd_hint".to_string(),
+                        modified_date: 0,
+                        size: 0,
+                        file_type: crate::models::FileType::Application,
+                    },
+                    score: 1.0,
+                    match_type: "KillCommandHint".to_string(),
+                    icon_base64: None,
+                });
+            }
+            results.truncate(30);
             return Some((results, 0.0, 0.0));
         }
 
@@ -462,20 +503,27 @@ impl UIBridge {
         let search_start = std::time::Instant::now();
         let query = crate::query_parser::parse_query(raw_query);
 
-        // 1. Execute File Search (leveraging prefix subset cache & cooperative cancellation)
-        let (mut results, matched_files) =
-            self.search_engine
-                .search_cancellable(&query, cancel_token, expected_id)?;
+        // 1. Fused SoA search + ranking + top-K selection (zero FileMetadata clones for rejected/non-top-K!)
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let history_snapshot = self.learning.snapshot_for_query(&query.raw);
+        let mut results = self.index.search_ranked_top_k_cancellable(
+            &query,
+            &history_snapshot,
+            now_ts,
+            96,
+            cancel_token,
+            expected_id,
+        )?;
         let search_time_ms = search_start.elapsed().as_micros() as f64 / 1000.0;
+        let rank_time_ms = 0.0;
+        let matched_files: Vec<FileMetadata> = Vec::new();
 
         if is_cancelled() {
             return None;
         }
-
-        // 2. Score and Top-K partial sort matching file results in O(N + K log K)
-        let rank_start = std::time::Instant::now();
-        self.ranking_engine.rank_top_k(&mut results, &query, 96);
-        let rank_time_ms = rank_start.elapsed().as_micros() as f64 / 1000.0;
 
         // 2b. Deduplicate applications and shortcuts by normalized name so the UI never renders duplicate apps
         let mut seen_apps = std::collections::HashSet::new();
@@ -1453,6 +1501,26 @@ mod tests {
         let direct = UIBridge::try_direct_path_result(&temp_dir.to_string_lossy(), false);
         assert!(direct.is_some());
         assert_eq!(direct.unwrap().metadata.file_type, crate::models::FileType::Folder);
+
+        // 14. Process killer: "kill" returns hint; "kill " (trailing space) enters live process mode;
+        // "kill __nonexistent__" returns empty-match hint without triggering web search
+        let (kill_bare, _) = bridge.search("kill");
+        assert_eq!(kill_bare.len(), 1);
+        assert_eq!(kill_bare[0].match_type, "KillCommandHint");
+
+        let (kill_space, _) = bridge.search("kill ");
+        assert!(!kill_space.is_empty());
+        assert!(
+            kill_space
+                .iter()
+                .all(|r| r.match_type == "KillProcess" || r.match_type == "KillCommandHint"),
+            "Expected kill+space to return running processes or empty hint"
+        );
+
+        let (kill_miss, _) = bridge.search("kill __nonexistent_app_99999__");
+        assert_eq!(kill_miss.len(), 1);
+        assert_eq!(kill_miss[0].match_type, "KillCommandHint");
+        assert!(kill_miss[0].metadata.name.contains("__nonexistent_app_99999__"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
