@@ -102,18 +102,27 @@
     background: var(--bg-shell);
     overflow: hidden;
     opacity: 1;
-    transition: opacity 90ms var(--ease);
-  }
-
-  #launcher.is-hiding {
-    opacity: 0.92;
-    pointer-events: none;
   }
 
   .shell-inner {
     position: relative;
     display: flex;
     flex-direction: column;
+  }
+
+  #launcher.panel-enter .shell-inner {
+    animation: panelIn 105ms var(--ease) both;
+  }
+
+  @keyframes panelIn {
+    from {
+      opacity: 0.72;
+      transform: translateY(-3px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
   }
 
   /* Minimal top indexing progress bar */
@@ -1020,6 +1029,19 @@
 
   .btn.primary:hover {
     background: #FFFFFF;
+  }
+
+  .btn.danger {
+    background: var(--danger-soft);
+    color: var(--danger-text);
+    border-color: rgba(239, 68, 68, 0.28);
+    font-weight: 600;
+  }
+
+  .btn.danger:hover {
+    background: rgba(239, 68, 68, 0.24);
+    border-color: rgba(239, 68, 68, 0.42);
+    color: #FFFFFF;
   }
 
   .btn.sm {
@@ -2398,8 +2420,8 @@
     toastTimer: null,
     mediaPollTimer: null,
     lastResizeHeight: 0,
-    resizeRaf: 0,
-    searchRaf: 0,
+    resizeTimer: null,
+    preserveSelectionOnce: false,
   };
 
   // ==================== DOM REFS ====================
@@ -2469,16 +2491,28 @@
   document.getElementById('onb-logo-mark').innerHTML = ICONS.command;
 
   // ==================== WINDOW HEIGHT SYNC ====================
-  function scheduleResize() {
-    if (state.resizeRaf) return;
-    state.resizeRaf = requestAnimationFrame(() => {
-      state.resizeRaf = 0;
-      const h = Math.ceil(launcherEl.offsetHeight);
-      if (h > 40 && Math.abs(h - state.lastResizeHeight) >= 2) {
-        state.lastResizeHeight = h;
-        postIpc({ type: 'resize', height: h });
-      }
-    });
+  // Uses setTimeout coalescing instead of requestAnimationFrame because Chromium/WebView2
+  // can pause rAF when a window hides/re-shows, which previously stalled resizes.
+  function measureAndSyncHeight() {
+    const h = Math.ceil(launcherEl.offsetHeight);
+    if (h > 40 && Math.abs(h - state.lastResizeHeight) >= 2) {
+      state.lastResizeHeight = h;
+      postIpc({ type: 'resize', height: h });
+    }
+  }
+
+  function scheduleResize(immediate = false) {
+    if (immediate) {
+      clearTimeout(state.resizeTimer);
+      state.resizeTimer = null;
+      measureAndSyncHeight();
+      return;
+    }
+    if (state.resizeTimer !== null) return;
+    state.resizeTimer = setTimeout(() => {
+      state.resizeTimer = null;
+      measureAndSyncHeight();
+    }, 0);
   }
 
   new ResizeObserver(() => scheduleResize()).observe(launcherEl);
@@ -2726,11 +2760,9 @@
 
   function applyTabFilter() {
     const all = state.allResults || [];
-    const tab = state.activeTab;
+    let tab = state.activeTab;
 
     const counts = { all: all.length, apps: 0, files: 0, folders: 0, settings: 0, web: 0 };
-    const matched = [];
-
     for (const r of all) {
       const ft = r.metadata.file_type;
       const mt = r.match_type;
@@ -2745,6 +2777,23 @@
       if (isFolder) counts.folders++;
       if (isSetting) counts.settings++;
       if (isWeb) counts.web++;
+    }
+
+    // Never hide live matches behind a stale empty filter tab from an earlier search
+    if (tab !== 'all' && all.length > 0 && (counts[tab] || 0) === 0) {
+      tab = 'all';
+      state.activeTab = 'all';
+    }
+
+    const matched = [];
+    for (const r of all) {
+      const ft = r.metadata.file_type;
+      const mt = r.match_type;
+      const isApp = ft === 'Application' || mt === 'SwitchWindow' || mt === 'KillProcess';
+      const isFolder = ft === 'Folder';
+      const isSetting = mt === 'WindowsSetting' || mt === 'SystemCommand' || mt === 'Calculator' || mt === 'UnitConversion' || mt === 'QuickTool';
+      const isWeb = mt === 'WebShortcut';
+      const isFile = !isApp && !isFolder && !isSetting && !isWeb;
 
       if (
         tab === 'all' ||
@@ -2759,7 +2808,8 @@
     }
 
     state.filteredResults = matched;
-    if (state.selectedIndex >= matched.length) state.selectedIndex = 0;
+    if (matched.length === 0) state.selectedIndex = 0;
+    else if (state.selectedIndex >= matched.length) state.selectedIndex = matched.length - 1;
 
     filterTabsEl.querySelectorAll('.tab-btn').forEach(btn => {
       const t = btn.dataset.tab;
@@ -2795,15 +2845,18 @@
     if (!items.length) {
       resultsBodyEl.classList.add('single-pane');
       const webSearchQ = escapeHtml(query);
+      const isKillQuery = searchInput.value.trimStart().toLowerCase().startsWith('kill ');
       resultsListEl.innerHTML = `
         <div class="empty-state">
-          <div class="empty-state-title">${state.browseStack.length ? 'Empty folder' : 'No local matches'}</div>
+          <div class="empty-state-title">${state.browseStack.length ? 'Empty folder' : (isKillQuery ? 'No running applications' : 'No local matches')}</div>
           <div class="empty-state-sub">
             ${state.browseStack.length
               ? 'No visible items here. Press ← to go back.'
-              : `Press <span class="kbd">↵</span> to search the web for "${webSearchQ}".`}
+              : (isKillQuery
+                ? 'All matching applications have been closed.'
+                : `Press <span class="kbd">↵</span> to search the web for "${webSearchQ}".`)}
           </div>
-          ${!state.browseStack.length && query ? `<button type="button" class="btn primary" id="empty-web-btn" style="margin-top:6px;">Search Web</button>` : ''}
+          ${!state.browseStack.length && !isKillQuery && query ? `<button type="button" class="btn primary" id="empty-web-btn" style="margin-top:6px;">Search Web</button>` : ''}
         </div>
       `;
       const webBtn = document.getElementById('empty-web-btn');
@@ -2813,15 +2866,20 @@
 
     resultsBodyEl.classList.remove('single-pane');
 
-    // Keyed row reuse prevents <img> re-decode flicker while typing
+    // True in-place keyed DOM reconciliation: never detaches existing matching rows so
+    // clicks between keystrokes are never dropped and 96x96 icons never re-decode/flicker.
     const existingByKey = new Map();
-    Array.from(resultsListEl.children).forEach(el => {
+    for (let i = 0; i < resultsListEl.children.length; i++) {
+      const el = resultsListEl.children[i];
       if (el.dataset && el.dataset.rowKey) existingByKey.set(el.dataset.rowKey, el);
-    });
+    }
 
-    const frag = document.createDocumentFragment();
+    const desiredNodes = [];
+    const desiredKeys = new Set();
+
     items.forEach((item, idx) => {
       const key = (item.match_type || '') + '::' + (item.metadata.full_path || item.metadata.name);
+      desiredKeys.add(key);
       let row = existingByKey.get(key);
       const isSelected = idx === state.selectedIndex;
       const cat = getCategorySvgInfo(item);
@@ -2891,11 +2949,23 @@
         (item.metadata.file_type === 'Folder' ? `<span class="row-chevron">${ICONS.chevron}</span>` : '');
       if (trailWrap.innerHTML !== trailHtml) trailWrap.innerHTML = trailHtml;
 
-      frag.appendChild(row);
+      desiredNodes.push(row);
     });
 
-    resultsListEl.innerHTML = '';
-    resultsListEl.appendChild(frag);
+    // Remove stale children not in desired set (including any previous empty-state wrapper)
+    Array.from(resultsListEl.children).forEach(child => {
+      if (!child.dataset || !child.dataset.rowKey || !desiredKeys.has(child.dataset.rowKey)) {
+        child.remove();
+      }
+    });
+
+    // Patch DOM order in-place without detaching rows that are already in position
+    desiredNodes.forEach((node, idx) => {
+      const currentAtIdx = resultsListEl.children[idx];
+      if (currentAtIdx !== node) {
+        resultsListEl.insertBefore(node, currentAtIdx || null);
+      }
+    });
   }
 
   resultsListEl.addEventListener('click', (e) => {
@@ -2987,6 +3057,9 @@
       metaRowsHtml += `<div class="meta-line"><span class="meta-k">Location</span><span class="meta-v" title="${escapeHtml(meta.full_path)}">${escapeHtml(meta.parent_folder || meta.full_path)}</span></div>`;
     } else {
       metaRowsHtml += `<div class="meta-line"><span class="meta-k">Category</span><span class="meta-v">${escapeHtml(cat.label)}</span></div>`;
+      if (mt === 'KillProcess' && meta.size > 0) {
+        metaRowsHtml += `<div class="meta-line"><span class="meta-k">Memory</span><span class="meta-v">${escapeHtml(formatBytes(meta.size))}</span></div>`;
+      }
       if (meta.parent_folder) metaRowsHtml += `<div class="meta-line"><span class="meta-k">Details</span><span class="meta-v" title="${escapeHtml(meta.parent_folder)}">${escapeHtml(meta.parent_folder)}</span></div>`;
     }
 
@@ -2994,6 +3067,7 @@
       mt === 'Calculator' || mt === 'UnitConversion' || mt === 'QuickTool' || mt === 'ClipboardItem' ? 'Copy' :
       mt === 'SwitchWindow' ? 'Switch' :
       mt === 'KillProcess' ? 'Terminate' : 'Open';
+    const primaryBtnClass = mt === 'KillProcess' ? 'btn danger grow' : 'btn primary grow';
 
     const secondaryBtn =
       meta.file_type === 'Folder'
@@ -3016,7 +3090,7 @@
         <div class="inspector-meta">${metaRowsHtml}</div>
       </div>
       <div class="inspector-actions">
-        <button type="button" class="btn primary grow" id="insp-primary">${primaryLabel}</button>
+        <button type="button" class="${primaryBtnClass}" id="insp-primary">${primaryLabel}</button>
         ${secondaryBtn}
         ${pinBtn}
       </div>
@@ -3095,9 +3169,9 @@
       applyTabFilter();
       const resultsPane = document.getElementById('results-pane');
       if (resultsPane && typeof saved.scrollTop === 'number') {
-        requestAnimationFrame(() => {
+        setTimeout(() => {
           resultsPane.scrollTop = saved.scrollTop;
-        });
+        }, 0);
       }
       // Keep caret cleanly at end so ArrowRight can re-enter immediately
       searchInput.focus();
@@ -3201,7 +3275,29 @@
     if (!item || !item.metadata) return;
     const path = item.metadata.full_path || '';
     const mt = item.match_type || '';
-    if (['kill_cmd_hint', 'clipboard_empty_hint', 'win_cmd_hint', '__empty_folder_hint__'].includes(path)) return;
+
+    // Pressing Enter/clicking on "Kill Process" hint jumps right into the live process list
+    if (path === 'kill_cmd_hint') {
+      if (!searchInput.value.trimStart().toLowerCase().startsWith('kill ')) {
+        searchInput.value = 'kill ';
+        triggerSearch('kill ');
+        searchInput.focus();
+        searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
+      }
+      return;
+    }
+
+    if (['clipboard_empty_hint', 'win_cmd_hint', '__empty_folder_hint__'].includes(path)) return;
+
+    // Terminate process in-place: keep Kelp active & refresh list so multiple apps can be closed
+    if (mt === 'KillProcess' || path.startsWith('kill://')) {
+      const pid = Number(path.slice('kill://'.length));
+      if (!Number.isNaN(pid) && pid > 0) {
+        postIpc({ type: 'kill_process', pid, name: item.metadata.name || ('PID ' + pid) });
+      }
+      searchInput.focus();
+      return;
+    }
 
     if (path.startsWith('__web_search__:')) {
       postIpc({ type: 'search_web', query: path.slice('__web_search__:'.length) });
@@ -3721,21 +3817,12 @@
   });
 
   // ==================== HEADER & FOOTER EVENTS ====================
+  // Send search directly without requestAnimationFrame gating so WebView2 frame throttling
+  // can never swallow keystrokes; Rust cooperatively cancels superseded queries via query_id.
   searchInput.addEventListener('input', () => {
-    const val = searchInput.value;
-    if (!val) {
-      if (state.searchRaf) { cancelAnimationFrame(state.searchRaf); state.searchRaf = 0; }
-      triggerSearch('');
-      return;
-    }
-    if (state.searchRaf) return;
-    state.searchRaf = requestAnimationFrame(() => {
-      state.searchRaf = 0;
-      triggerSearch(searchInput.value);
-    });
+    triggerSearch(searchInput.value);
   });
   clearBtn.onclick = () => {
-    if (state.searchRaf) { cancelAnimationFrame(state.searchRaf); state.searchRaf = 0; }
     searchInput.value = '';
     triggerSearch('');
     searchInput.focus();
@@ -3984,7 +4071,16 @@
         setSelectedIndex(state.selectedIndex - 1, true);
       } else if (e.key === 'Tab') {
         e.preventDefault();
-        openActionsForSelected();
+        if (e.ctrlKey && state.browseStack.length === 0) {
+          const tabs = ['all', 'apps', 'files', 'folders', 'settings', 'web'];
+          const curIdx = tabs.indexOf(state.activeTab);
+          const nextIdx = (curIdx + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length;
+          state.activeTab = tabs[nextIdx];
+          state.selectedIndex = 0;
+          applyTabFilter();
+        } else {
+          openActionsForSelected();
+        }
       } else if (e.key === 'ArrowLeft') {
         // Navigate back up folders when filter is empty or cursor is at start
         const atStart = !searchInput.value || (searchInput.selectionStart === 0 && searchInput.selectionEnd === 0);
@@ -4048,21 +4144,29 @@
   function showLauncher(gen) {
     if (typeof gen === 'number' && gen > 0) state.showGen = gen;
     clearTimeout(state.hideTimer);
-    launcherEl.classList.remove('is-hiding');
+    clearTimeout(state.resizeTimer);
+    state.resizeTimer = null;
+    state.lastResizeHeight = 0;
+    launcherEl.classList.remove('panel-enter');
+    void launcherEl.offsetWidth;
+    launcherEl.classList.add('panel-enter');
     launcherEl.classList.add('visible');
     if (state.view !== 'settings' && state.view !== 'onboarding') {
-      if (!searchInput.value.trim() && state.browseStack.length === 0 && state.view !== 'clipboard') {
+      if (searchInput.value.trim() && state.browseStack.length === 0 && state.view !== 'clipboard') {
+        triggerSearch(searchInput.value);
+      } else if (!searchInput.value.trim() && state.browseStack.length === 0 && state.view !== 'clipboard') {
         setActiveView('home');
       }
     }
+    window.focus();
     searchInput.focus();
     searchInput.select();
-    scheduleResize();
+    scheduleResize(true);
+    setTimeout(() => scheduleResize(true), 40);
   }
 
   function cancelHide() {
     clearTimeout(state.hideTimer);
-    launcherEl.classList.remove('is-hiding');
     launcherEl.classList.add('visible');
   }
 
@@ -4073,31 +4177,34 @@
     stopMediaPolling();
     closeActions();
     closeConfirmDialog();
-    launcherEl.classList.add('is-hiding');
-    state.hideTimer = setTimeout(() => {
-      if (targetGen < state.showGen) {
-        launcherEl.classList.remove('is-hiding');
-        return;
-      }
-      state.browseStack = [];
-      state.browseItems = [];
-      state.savedSearch = null;
-      state.pendingRestoreIndex = null;
-      searchInput.value = '';
-      state.allResults = [];
-      state.filteredResults = [];
-      state.activeTab = 'all';
-      if (state.view !== 'onboarding') setActiveView('home');
-      launcherEl.classList.remove('is-hiding');
-      postIpc({ type: 'hide_window', show_gen: targetGen });
-    }, 115);
+    // Hide the native host window IMMEDIATELY (zero 115ms lag, zero focus fight, zero flash)
+    postIpc({ type: 'hide_window', show_gen: targetGen });
+    state.browseStack = [];
+    state.browseItems = [];
+    state.savedSearch = null;
+    state.pendingRestoreIndex = null;
+    searchInput.value = '';
+    state.allResults = [];
+    state.filteredResults = [];
+    state.activeTab = 'all';
+    launcherEl.classList.remove('panel-enter');
+    if (state.view !== 'onboarding') setActiveView('home');
   }
 
-  // Safety net: never leave the launcher faded out if the WebView regains focus
+  // Safety nets: never leave the launcher faded out or un-resized after visibility/focus transitions
   window.addEventListener('focus', () => {
     clearTimeout(state.hideTimer);
-    launcherEl.classList.remove('is-hiding');
     launcherEl.classList.add('visible');
+    scheduleResize();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      clearTimeout(state.hideTimer);
+      launcherEl.classList.add('visible');
+      state.lastResizeHeight = 0;
+      scheduleResize(true);
+    }
   });
 
   window.showLauncher = showLauncher;
@@ -4105,6 +4212,23 @@
   window.hideLauncher = hideLauncher;
   window.showSettings = showSettings;
   window.showToast = showToast;
+
+  window.onProcessKilled = function(pid, success, message) {
+    showToast(message || (success ? 'Closed application' : 'Failed to close application'), !!success, false);
+    if (success && pid) {
+      const targetPath = 'kill://' + pid;
+      state.allResults = (state.allResults || []).filter(r => !(r.metadata && r.metadata.full_path === targetPath));
+      if (state.view === 'results') {
+        applyTabFilter();
+      }
+    }
+    if (searchInput.value.trimStart().toLowerCase().startsWith('kill ')) {
+      state.preserveSelectionOnce = true;
+      triggerSearch(searchInput.value);
+    }
+    window.focus();
+    searchInput.focus();
+  };
 
   window.showOnboarding = function(gen) {
     if (typeof gen === 'number' && gen > 0) state.showGen = gen;
@@ -4116,10 +4240,15 @@
   };
 
   window.setResults = function(results, debugInfo) {
-    if (state.view === 'clipboard' || state.browseStack.length > 0) return;
+    if (state.view === 'clipboard' || state.view === 'settings' || state.view === 'onboarding' || state.browseStack.length > 0) return;
     if (!searchInput.value.trim()) { setActiveView('home'); return; }
     state.allResults = Array.isArray(results) ? results : [];
-    state.selectedIndex = 0;
+    if (state.preserveSelectionOnce) {
+      state.preserveSelectionOnce = false;
+      state.selectedIndex = Math.min(state.selectedIndex, Math.max(0, state.allResults.length - 1));
+    } else {
+      state.selectedIndex = 0;
+    }
 
     if (debugInfo && typeof debugInfo === 'object') {
       debugPillEl.textContent = `${Number(debugInfo.search_time_ms || 0).toFixed(1)}ms · ${Number(debugInfo.files_count || 0).toLocaleString()} files`;
@@ -4128,8 +4257,10 @@
       debugPillEl.classList.remove('visible');
     }
 
-    applyTabFilter();
+    // Switch view BEFORE applyTabFilter so #results-body is visible when height is measured
     if (state.view !== 'results') setActiveView('results');
+    applyTabFilter();
+    scheduleResize(true);
   };
 
   window.setFolderContents = function(results) {
