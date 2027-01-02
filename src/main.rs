@@ -38,11 +38,14 @@ fn load_icon_from_memory() -> tray_icon::Icon {
 }
 
 /// Acquires a per-user named Windows mutex to guarantee only one Kelp instance runs at a time.
+/// If another instance is already running, signals its wake event so the existing window pops up.
 #[cfg(target_os = "windows")]
 fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    };
 
     let name: Vec<u16> = "Local\\KelpLauncherSingleInstance_v2\0"
         .encode_utf16()
@@ -52,6 +55,14 @@ fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE>
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(handle);
+                    // Wake up the already-running instance so launching kelp.exe shows the window
+                    let wake_name: Vec<u16> = "Local\\KelpLauncherWakeEvent_v2\0"
+                        .encode_utf16()
+                        .collect();
+                    if let Ok(evt) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wake_name.as_ptr())) {
+                        let _ = SetEvent(evt);
+                        let _ = CloseHandle(evt);
+                    }
                     None
                 } else {
                     Some(handle)
@@ -60,6 +71,38 @@ fn acquire_single_instance_mutex() -> Option<windows::Win32::Foundation::HANDLE>
             Err(_) => None,
         }
     }
+}
+
+/// Spawns a sleeping background thread that listens for secondary-instance launch wake signals.
+#[cfg(target_os = "windows")]
+fn spawn_single_instance_wake_listener(proxy: tao::event_loop::EventLoopProxy<UserEvent>) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    let _ = std::thread::Builder::new()
+        .name("kelp-wake-listener".to_string())
+        .spawn(move || {
+            let wake_name: Vec<u16> = "Local\\KelpLauncherWakeEvent_v2\0"
+                .encode_utf16()
+                .collect();
+            unsafe {
+                if let Ok(evt) = CreateEventW(None, false, false, PCWSTR(wake_name.as_ptr())) {
+                    loop {
+                        let wait = WaitForSingleObject(evt, INFINITE);
+                        if wait.0 == 0 {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                                windows::Win32::System::Threading::GetCurrentProcessId(),
+                            );
+                            if proxy.send_event(UserEvent::WakeAndShow).is_err() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
 }
 
 #[derive(Deserialize)]
@@ -215,7 +258,17 @@ enum UserEvent {
         error_msg: Option<String>,
     },
     KillProcessRequest { pid: u32, name: String },
-    ProcessKilled { success: bool, message: String },
+    ProcessKilled {
+        pid: u32,
+        success: bool,
+        message: String,
+    },
+    NotifyToast {
+        success: bool,
+        message: String,
+        auto_hide: bool,
+    },
+    WakeAndShow,
     GetMediaStateRequest,
     MediaStateReady { state_json: String },
     MediaControlRequest { action: String },
@@ -326,14 +379,35 @@ unsafe fn center_window_on_active_monitor(window: &tao::window::Window) -> f64 {
 #[cfg(target_os = "windows")]
 unsafe fn apply_native_dwm_styling(window: &tao::window::Window) {
     use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
+    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows::Win32::UI::WindowsAndMessaging::{SetClassLongPtrW, GCLP_HBRBACKGROUND};
 
     let hwnd = windows::Win32::Foundation::HWND(window.hwnd() as *mut _);
 
-    // 1. Dark mode window chrome so the native shadow & 1px frame match #171718
+    // 0. Replace default white Win32 WNDCLASS background brush with #171718 (BGR 0x00181717)
+    // so the host HWND can never flash white during show, hide, or resize.
+    let dark_brush = CreateSolidBrush(COLORREF(0x00181717));
+    if !dark_brush.is_invalid() {
+        let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, dark_brush.0 as isize);
+    }
+
+    // 1. Disable Windows 11 DWM close/open window transition animations so pressing Esc never
+    // triggers the jarring OS shrink/white-flash closing animation.
+    let disable_transitions: i32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_TRANSITIONS_FORCEDISABLED,
+        &disable_transitions as *const _ as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+
+    // 2. Dark mode window chrome so the native shadow & 1px frame match #171718
     let dark_mode: i32 = 1;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -342,7 +416,7 @@ unsafe fn apply_native_dwm_styling(window: &tao::window::Window) {
         std::mem::size_of::<i32>() as u32,
     );
 
-    // 2. Native Windows 11 rounded corners
+    // 3. Native Windows 11 rounded corners
     let corner_pref = DWMWCP_ROUND;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -351,7 +425,7 @@ unsafe fn apply_native_dwm_styling(window: &tao::window::Window) {
         std::mem::size_of_val(&corner_pref) as u32,
     );
 
-    // 3. Subtle dark hairline border (#2B2B2E in BGR COLORREF = 0x002E2B2B)
+    // 4. Subtle dark hairline border (#2B2B2E in BGR COLORREF = 0x002E2B2B)
     let border_color: u32 = 0x002E2B2B;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -360,7 +434,7 @@ unsafe fn apply_native_dwm_styling(window: &tao::window::Window) {
         std::mem::size_of::<u32>() as u32,
     );
 
-    // 4. Match caption color to #171718 (BGR = 0x00181717) so there is never a light top strip
+    // 5. Match caption color to #171718 (BGR = 0x00181717) so there is never a light top strip
     let caption_color: u32 = 0x00181717;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -399,13 +473,50 @@ unsafe fn force_set_foreground_window(window: &tao::window::Window, always_on_to
     );
     let _ = SetForegroundWindow(hwnd);
     window.set_focus();
-    // Force a fresh compositor repaint so transparent WebView2 surfaces never stall blank
+    // Force a fresh compositor repaint so WebView2 surfaces never stall blank
     let _ = RedrawWindow(
         hwnd,
         None,
         None,
         RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
     );
+}
+
+/// Shows the host window, synchronizes WebView2 visibility & programmatic focus,
+/// and pulses the DirectComposition surface so Chromium never stalls blank or skips frames.
+#[cfg(target_os = "windows")]
+unsafe fn show_launcher_window(
+    window: &tao::window::Window,
+    webview: &wry::WebView,
+    always_on_top: bool,
+) -> f64 {
+    let max_h = center_window_on_active_monitor(window);
+    let _ = webview.set_visible(true);
+    force_set_foreground_window(window, always_on_top);
+
+    // 1px synthetic resize pulse wakes WebView2's DirectComposition compositor & WM_SIZE bounds
+    let scale = window.scale_factor().max(1.0);
+    let cur = window.inner_size();
+    let cur_h = (cur.height as f64 / scale).clamp(60.0, max_h);
+    window.set_inner_size(LogicalSize::new(WINDOW_LOGICAL_WIDTH, cur_h + 1.0));
+    window.set_inner_size(LogicalSize::new(WINDOW_LOGICAL_WIDTH, cur_h));
+
+    let _ = webview.focus();
+    max_h
+}
+
+/// Synchronously hides the host Win32 window FIRST, then detaches WebView2 visibility.
+/// Hiding the parent HWND before WebView2 prevents any frame where the bare host background could flash.
+fn hide_launcher_window(window: &tao::window::Window, webview: &wry::WebView) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        let hwnd = windows::Win32::Foundation::HWND(window.hwnd() as *mut _);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    window.set_visible(false);
+    let _ = webview.set_visible(false);
 }
 
 /// Decodes a percent-encoded query parameter value (UTF-8 safe).
@@ -473,10 +584,11 @@ async fn main() {
 
     info!("Starting Kelp Launcher v{}...", env!("CARGO_PKG_VERSION"));
 
-    // Configure WebView2 user data folder before WebView initialization
+    // Configure WebView2 user data folder and dark default backing surface BEFORE WebView2 init
     let webview_cache_dir = engine::utilities::get_app_data_dir().join("webview_data");
     let _ = std::fs::create_dir_all(&webview_cache_dir);
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_cache_dir);
+    std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF171718");
 
     // 4. Initialize Windows COM library for Shell APIs
     unsafe {
@@ -533,6 +645,9 @@ async fn main() {
     // 8. Create Tao Event Loop
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let event_loop_proxy = event_loop.create_proxy();
+
+    #[cfg(target_os = "windows")]
+    spawn_single_instance_wake_listener(event_loop_proxy.clone());
 
     // 9. Register Dynamic Global Hotkey (graceful error handling, never panics)
     let hotkey_manager = match GlobalHotKeyManager::new() {
@@ -891,8 +1006,11 @@ async fn main() {
     let modal_dialog_open = Arc::new(AtomicBool::new(false));
     let mut last_blur_hide_at: Option<Instant> = None;
     let mut last_show_at: Option<Instant> = None;
+    // Show immediately on manual launch; stay quiet in tray when started via Windows Startup (--background)
+    let start_in_background = std::env::args()
+        .any(|a| a.eq_ignore_ascii_case("--background") || a.eq_ignore_ascii_case("--autostart"));
     let mut frontend_ready = false;
-    let mut pending_show = false;
+    let mut pending_show = !start_in_background;
     let mut pending_settings = false;
     let mut show_gen: u64 = 0;
 
@@ -909,7 +1027,7 @@ async fn main() {
                 ..
             } => {
                 show_gen = show_gen.wrapping_add(1);
-                window.set_visible(false);
+                hide_launcher_window(&window, &webview);
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(focused),
@@ -974,8 +1092,8 @@ async fn main() {
                         show_gen = show_gen.wrapping_add(1);
                         last_show_at = Some(Instant::now());
                         unsafe {
-                            max_window_logical_height = center_window_on_active_monitor(&window);
-                            force_set_foreground_window(&window, current_config.always_on_top);
+                            max_window_logical_height =
+                                show_launcher_window(&window, &webview, current_config.always_on_top);
                         }
                         let _ = webview.evaluate_script(&format!(
                             "if (window.showSettings) {{ window.showSettings(); }} if (window.showLauncher) {{ window.showLauncher({}); }}",
@@ -986,8 +1104,8 @@ async fn main() {
                         show_gen = show_gen.wrapping_add(1);
                         last_show_at = Some(Instant::now());
                         unsafe {
-                            max_window_logical_height = center_window_on_active_monitor(&window);
-                            force_set_foreground_window(&window, current_config.always_on_top);
+                            max_window_logical_height =
+                                show_launcher_window(&window, &webview, current_config.always_on_top);
                         }
                         if current_config.first_run {
                             let _ = webview.evaluate_script(&format!(
@@ -1001,6 +1119,37 @@ async fn main() {
                             ));
                         }
                     }
+                }
+                UserEvent::WakeAndShow => {
+                    if !frontend_ready {
+                        pending_show = true;
+                        return;
+                    }
+                    show_gen = show_gen.wrapping_add(1);
+                    last_show_at = Some(Instant::now());
+                    unsafe {
+                        max_window_logical_height =
+                            show_launcher_window(&window, &webview, current_config.always_on_top);
+                    }
+                    let _ = webview.evaluate_script(&format!(
+                        "if (window.showLauncher) {{ window.showLauncher({}); }}",
+                        show_gen
+                    ));
+                    let proxy_bg = event_loop_proxy.clone();
+                    let engine_bg = engine.clone();
+                    tokio::task::spawn_blocking(move || {
+                        engine::clipboard::sync_system_clipboard();
+                        let pinned = engine_bg.get_pinned_search_results_with_icons(false);
+                        let recents = engine_bg.get_recent_search_results(6);
+                        let pinned_json =
+                            serde_json::to_string(&pinned).unwrap_or_else(|_| "[]".to_string());
+                        let recents_json =
+                            serde_json::to_string(&recents).unwrap_or_else(|_| "[]".to_string());
+                        let _ = proxy_bg.send_event(UserEvent::PinnedResultsReady {
+                            results_json: pinned_json,
+                            recents_json,
+                        });
+                    });
                 }
                 UserEvent::GlobalHotkey(hotkey_event) => {
                     if hotkey_event.id == current_hotkey_id
@@ -1019,8 +1168,11 @@ async fn main() {
                             show_gen = show_gen.wrapping_add(1);
                             last_show_at = Some(Instant::now());
                             unsafe {
-                                max_window_logical_height = center_window_on_active_monitor(&window);
-                                force_set_foreground_window(&window, current_config.always_on_top);
+                                max_window_logical_height = show_launcher_window(
+                                    &window,
+                                    &webview,
+                                    current_config.always_on_top,
+                                );
                             }
                             let _ = webview.evaluate_script(&format!(
                                 "if (window.showLauncher) {{ window.showLauncher({}); }}",
@@ -1146,7 +1298,11 @@ async fn main() {
                                 Ok(_) => (true, "Copied to clipboard".to_string()),
                                 Err(e) => (false, format!("Clipboard error: {}", e)),
                             };
-                            let _ = proxy.send_event(UserEvent::ProcessKilled { success, message });
+                            let _ = proxy.send_event(UserEvent::NotifyToast {
+                                success,
+                                message,
+                                auto_hide: success,
+                            });
                         });
                         return;
                     }
@@ -1164,15 +1320,23 @@ async fn main() {
                             tokio::task::spawn_blocking(move || {
                                 let res = engine::process::terminate_process(pid);
                                 let (success, message) = match res {
-                                    Ok(_) => (true, format!("Terminated PID {}", pid)),
+                                    Ok(_) => (true, format!("Closed PID {}", pid)),
                                     Err(e) => (false, e),
                                 };
-                                let _ =
-                                    proxy.send_event(UserEvent::ProcessKilled { success, message });
+                                let _ = proxy.send_event(UserEvent::ProcessKilled {
+                                    pid,
+                                    success,
+                                    message,
+                                });
                             });
                         }
                         return;
                     }
+                    // Hide launcher right away so the launched app (or single-instance app it wakes)
+                    // immediately receives clean foreground focus without fighting HWND_TOPMOST.
+                    show_gen = show_gen.wrapping_add(1);
+                    hide_launcher_window(&window, &webview);
+
                     let engine_c = engine.clone();
                     let path_clone = path.clone();
                     tokio::task::spawn_blocking(move || {
@@ -1181,8 +1345,16 @@ async fn main() {
                         }
                     });
                     let path_launch = path.clone();
+                    let proxy_launch = event_loop_proxy.clone();
                     tokio::task::spawn_blocking(move || {
-                        launch_file(&path_launch);
+                        if let Err(e) = launch_file(&path_launch) {
+                            warn!("Failed to launch '{}': {}", path_launch, e);
+                            let _ = proxy_launch.send_event(UserEvent::NotifyToast {
+                                success: false,
+                                message: e,
+                                auto_hide: false,
+                            });
+                        }
                     });
                 }
                 UserEvent::SearchWeb { query } => {
@@ -1211,7 +1383,7 @@ async fn main() {
                                     "Cannot enumerate directory '{}': {}. Opening in Explorer as fallback.",
                                     path, e
                                 );
-                                launch_file(&path);
+                                let _ = launch_file(&path);
                                 let _ = proxy.send_event(UserEvent::BrowseFolderCompleted {
                                     browse_id: effective_id,
                                     results_json: "[]".to_string(),
@@ -1361,35 +1533,24 @@ async fn main() {
                 }
                 UserEvent::RunAsAdminRequest { path } => {
                     tokio::task::spawn_blocking(move || {
-                        let path_w = windows::core::HSTRING::from(path.as_str());
-                        let verb_w = windows::core::HSTRING::from("runas");
-                        unsafe {
-                            let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                                windows::core::PCWSTR(verb_w.as_ptr()),
-                                windows::core::PCWSTR(path_w.as_ptr()),
-                                windows::core::PCWSTR(std::ptr::null()),
-                                windows::core::PCWSTR(std::ptr::null()),
-                                windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                            );
+                        let _com = ComStaGuard::new();
+                        allow_launched_app_foreground();
+                        let dir = std::path::Path::new(&path)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string());
+                        if let Err(e) = shell_execute_checked(&path, Some("runas"), None, dir.as_deref()) {
+                            warn!("Run as admin failed for '{}': {}", path, e);
                         }
                     });
                 }
                 UserEvent::OpenFileLocationRequest { path } => {
                     tokio::task::spawn_blocking(move || {
+                        let _com = ComStaGuard::new();
+                        allow_launched_app_foreground();
                         let clean_path = path.replace('"', "");
-                        let explorer_w = windows::core::HSTRING::from("explorer.exe");
                         let args = format!("/select,\"{}\"", clean_path);
-                        let args_w = windows::core::HSTRING::from(args.as_str());
-                        unsafe {
-                            let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                                windows::core::PCWSTR(std::ptr::null()),
-                                windows::core::PCWSTR(explorer_w.as_ptr()),
-                                windows::core::PCWSTR(args_w.as_ptr()),
-                                windows::core::PCWSTR(std::ptr::null()),
-                                windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                            );
+                        if let Err(e) = shell_execute_checked("explorer.exe", None, Some(&args), None) {
+                            warn!("Open file location failed for '{}': {}", path, e);
                         }
                     });
                 }
@@ -1413,9 +1574,10 @@ async fn main() {
                                     .spawn()
                             });
                         if let Err(e) = launched {
-                            let _ = proxy.send_event(UserEvent::ProcessKilled {
+                            let _ = proxy.send_event(UserEvent::NotifyToast {
                                 success: false,
                                 message: format!("Could not open terminal: {}", e),
+                                auto_hide: false,
                             });
                         }
                     });
@@ -1431,9 +1593,10 @@ async fn main() {
                             .creation_flags(CREATE_NO_WINDOW)
                             .spawn();
                         if let Err(e) = launched {
-                            let _ = proxy.send_event(UserEvent::ProcessKilled {
+                            let _ = proxy.send_event(UserEvent::NotifyToast {
                                 success: false,
                                 message: format!("Could not open editor: {}", e),
+                                auto_hide: false,
                             });
                         }
                     });
@@ -1457,16 +1620,18 @@ async fn main() {
                                     .file_name()
                                     .map(|n| n.to_string_lossy().to_string())
                                     .unwrap_or_else(|| "item".to_string());
-                                let _ = proxy.send_event(UserEvent::ProcessKilled {
+                                let _ = proxy.send_event(UserEvent::NotifyToast {
                                     success: true,
                                     message: format!("Copied \"{}\"", name),
+                                    auto_hide: true,
                                 });
                             }
                             Err(e) => {
                                 warn!("Failed to copy file '{}' to clipboard: {}", path, e);
-                                let _ = proxy.send_event(UserEvent::ProcessKilled {
+                                let _ = proxy.send_event(UserEvent::NotifyToast {
                                     success: false,
                                     message: format!("Could not copy item: {}", e),
+                                    auto_hide: false,
                                 });
                             }
                         }
@@ -1488,7 +1653,7 @@ async fn main() {
                             .map(|t| t.elapsed() < Duration::from_millis(180))
                             .unwrap_or(false);
                         if !just_shown {
-                            window.set_visible(false);
+                            hide_launcher_window(&window, &webview);
                         }
                     }
                 }
@@ -1520,8 +1685,11 @@ async fn main() {
                             show_gen = show_gen.wrapping_add(1);
                             last_show_at = Some(Instant::now());
                             unsafe {
-                                max_window_logical_height = center_window_on_active_monitor(&window);
-                                force_set_foreground_window(&window, current_config.always_on_top);
+                                max_window_logical_height = show_launcher_window(
+                                    &window,
+                                    &webview,
+                                    current_config.always_on_top,
+                                );
                             }
                             let _ = webview.evaluate_script(&format!(
                                 "if (window.showLauncher) {{ window.showLauncher({}); }}",
@@ -1542,8 +1710,8 @@ async fn main() {
                         show_gen = show_gen.wrapping_add(1);
                         last_show_at = Some(Instant::now());
                         unsafe {
-                            max_window_logical_height = center_window_on_active_monitor(&window);
-                            force_set_foreground_window(&window, current_config.always_on_top);
+                            max_window_logical_height =
+                                show_launcher_window(&window, &webview, current_config.always_on_top);
                         }
                         let _ = webview.evaluate_script(&format!(
                             "if (window.showLauncher) {{ window.showLauncher({}); }}",
@@ -1572,8 +1740,8 @@ async fn main() {
                         show_gen = show_gen.wrapping_add(1);
                         last_show_at = Some(Instant::now());
                         unsafe {
-                            max_window_logical_height = center_window_on_active_monitor(&window);
-                            force_set_foreground_window(&window, current_config.always_on_top);
+                            max_window_logical_height =
+                                show_launcher_window(&window, &webview, current_config.always_on_top);
                         }
                         let _ = webview.evaluate_script(&format!(
                             "if (window.showSettings) {{ window.showSettings(); }} if (window.showLauncher) {{ window.showLauncher({}); }}",
@@ -1893,19 +2061,47 @@ async fn main() {
                     tokio::task::spawn_blocking(move || {
                         let res = engine::process::terminate_process(pid);
                         let (success, message) = match res {
-                            Ok(_) => (true, format!("Terminated {} (PID {})", name, pid)),
+                            Ok(_) => (true, format!("Closed {}", name)),
                             Err(e) => (false, e),
                         };
-                        let _ = proxy.send_event(UserEvent::ProcessKilled { success, message });
+                        let _ = proxy.send_event(UserEvent::ProcessKilled {
+                            pid,
+                            success,
+                            message,
+                        });
                     });
                 }
-                UserEvent::ProcessKilled { success, message } => {
+                UserEvent::ProcessKilled {
+                    pid,
+                    success,
+                    message,
+                } => {
+                    // Keep Kelp active & focused so the user can terminate multiple apps in a row
+                    if window.is_visible() {
+                        let _ = webview.focus();
+                    }
                     let msg_json =
                         serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".to_string());
                     let script = format!(
-                        "if (window.showToast) {{ window.showToast({}, {}); }}",
+                        "if (window.onProcessKilled) {{ window.onProcessKilled({}, {}, {}); }}",
+                        pid,
+                        success,
+                        sanitize_json_for_js(&msg_json)
+                    );
+                    let _ = webview.evaluate_script(&script);
+                }
+                UserEvent::NotifyToast {
+                    success,
+                    message,
+                    auto_hide,
+                } => {
+                    let msg_json =
+                        serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".to_string());
+                    let script = format!(
+                        "if (window.showToast) {{ window.showToast({}, {}, {}); }}",
                         sanitize_json_for_js(&msg_json),
-                        success
+                        success,
+                        auto_hide
                     );
                     let _ = webview.evaluate_script(&script);
                 }
@@ -1940,17 +2136,19 @@ async fn main() {
                     let proxy = event_loop_proxy.clone();
                     tokio::task::spawn_blocking(move || match engine::windows_settings::execute_setting(&action) {
                         Ok(Some(msg)) => {
-                            let _ = proxy.send_event(UserEvent::ProcessKilled {
+                            let _ = proxy.send_event(UserEvent::NotifyToast {
                                 success: true,
                                 message: msg,
+                                auto_hide: true,
                             });
                         }
                         Ok(None) => {}
                         Err(e) => {
                             warn!("Failed to execute setting '{}': {}", action, e);
-                            let _ = proxy.send_event(UserEvent::ProcessKilled {
+                            let _ = proxy.send_event(UserEvent::NotifyToast {
                                 success: false,
                                 message: e,
+                                auto_hide: false,
                             });
                         }
                     });
@@ -2058,9 +2256,10 @@ async fn main() {
                         let _ = proxy.send_event(UserEvent::ClipboardHistoryReady {
                             entries_json: "[]".to_string(),
                         });
-                        let _ = proxy.send_event(UserEvent::ProcessKilled {
+                        let _ = proxy.send_event(UserEvent::NotifyToast {
                             success: true,
                             message: "Clipboard history cleared".to_string(),
+                            auto_hide: false,
                         });
                     });
                 }
@@ -2069,7 +2268,7 @@ async fn main() {
                     let _ = std::fs::create_dir_all(&log_dir);
                     let log_path = log_dir.to_string_lossy().to_string();
                     tokio::task::spawn_blocking(move || {
-                        launch_file(&log_path);
+                        let _ = launch_file(&log_path);
                     });
                 }
             },
@@ -2107,20 +2306,133 @@ fn build_stats_json(
     .to_string()
 }
 
-/// Launch selected file/folder using standard default association on Windows
-fn launch_file(path: &str) {
+/// RAII guard ensuring STA COM initialization on worker threads calling Shell/UWP APIs.
+struct ComStaGuard {
+    initialized: bool,
+}
+
+impl ComStaGuard {
+    fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            };
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            Self {
+                initialized: hr.is_ok(),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        Self { initialized: false }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.initialized {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Grants foreground activation permission to newly launched apps (and existing single-instance apps
+/// that a launched binary signals, such as Monolith or VantaTerminal).
+fn allow_launched_app_foreground() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+            windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+        );
+    }
+}
+
+/// Executes a file, folder, URL, or verb via `ShellExecuteExW` with proper working directory
+/// and structured Win32 error reporting (never silently swallows failures).
+fn shell_execute_checked(
+    target: &str,
+    verb: Option<&str>,
+    params: Option<&str>,
+    working_dir: Option<&str>,
+) -> Result<(), u32> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{GetLastError, HWND};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let file_w = HSTRING::from(target);
+    let verb_w = verb.map(HSTRING::from);
+    let params_w = params.map(HSTRING::from);
+    let dir_w = working_dir.map(HSTRING::from);
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        hwnd: HWND(std::ptr::null_mut()),
+        lpVerb: verb_w
+            .as_ref()
+            .map(|s| PCWSTR(s.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: params_w
+            .as_ref()
+            .map(|s| PCWSTR(s.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        lpDirectory: dir_w
+            .as_ref()
+            .map(|s| PCWSTR(s.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        if ShellExecuteExW(&mut sei).is_ok() {
+            Ok(())
+        } else {
+            Err(GetLastError().0)
+        }
+    }
+}
+
+/// Activates a UWP / MSIX Store application natively via `IApplicationActivationManager`.
+fn activate_uwp_app(aumid: &str) -> Result<u32, String> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::UI::Shell::{
+        ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+    };
+
+    unsafe {
+        let manager: IApplicationActivationManager =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+                .map_err(|e| format!("CoCreateInstance(ApplicationActivationManager): {}", e))?;
+        let aumid_w = HSTRING::from(aumid);
+        let pid = manager
+            .ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR::null(), AO_NONE)
+            .map_err(|e| format!("ActivateApplication({}): {}", aumid, e))?;
+        Ok(pid)
+    }
+}
+
+/// Launch selected app, file, folder, UWP package, or URL reliably on Windows.
+/// Guarantees STA COM init, foreground permission, proper working directory, UWP activation,
+/// automatic elevation retry (ERROR_ELEVATION_REQUIRED), and `.lnk`/`.exe` fallbacks.
+fn launch_file(path: &str) -> Result<(), String> {
     if path.is_empty() {
-        return;
+        return Ok(());
     }
     if let Some(copy_text) = path.strip_prefix("copy:") {
-        let _ = engine::clipboard::copy_to_clipboard(copy_text);
-        return;
+        return engine::clipboard::copy_to_clipboard(copy_text);
     }
     if let Some(hwnd_str) = path.strip_prefix("focus://") {
         if let Ok(hwnd) = hwnd_str.parse::<isize>() {
-            let _ = engine::process::focus_window(hwnd);
+            return engine::process::focus_window(hwnd);
         }
-        return;
+        return Ok(());
     }
     if path.starts_with("action:")
         || path.starts_with("ms-settings:")
@@ -2129,36 +2441,96 @@ fn launch_file(path: &str) {
         || path.ends_with(".msc")
         || path.contains(".cpl")
     {
-        if let Err(e) = engine::windows_settings::execute_setting(path) {
-            warn!("Failed to execute setting '{}': {}", path, e);
-        }
-        return;
+        return engine::windows_settings::execute_setting(path).map(|_| ());
     }
-    if path.starts_with("shell:AppsFolder\\") {
-        let exe_w = windows::core::HSTRING::from("explorer.exe");
-        let args_w = windows::core::HSTRING::from(path);
-        unsafe {
-            let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-                windows::core::PCWSTR(std::ptr::null()),
-                windows::core::PCWSTR(exe_w.as_ptr()),
-                windows::core::PCWSTR(args_w.as_ptr()),
-                windows::core::PCWSTR(std::ptr::null()),
-                windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-            );
+
+    let _com = ComStaGuard::new();
+    allow_launched_app_foreground();
+
+    // 1. UWP / MSIX / Store Apps: activate natively via IApplicationActivationManager
+    if let Some(aumid) = path.strip_prefix("shell:AppsFolder\\") {
+        if aumid.starts_with("http://") || aumid.starts_with("https://") {
+            return shell_execute_checked(aumid, None, None, None)
+                .map_err(|code| format!("Could not open link (Win32 error {})", code));
         }
-        return;
+        if activate_uwp_app(aumid).is_ok() {
+            return Ok(());
+        }
+        // Fallback for legacy GUID-based AppsFolder entries (e.g. `{1AC14E77-...}\cleanmgr.exe`)
+        return shell_execute_checked("explorer.exe", None, Some(path), None)
+            .map_err(|code| format!("Could not launch app '{}' (Win32 error {})", aumid, code));
     }
-    let path_w = windows::core::HSTRING::from(path);
-    unsafe {
-        let _ = windows::Win32::UI::Shell::ShellExecuteW(
-            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
-            windows::core::PCWSTR(std::ptr::null()),
-            windows::core::PCWSTR(path_w.as_ptr()),
-            windows::core::PCWSTR(std::ptr::null()),
-            windows::core::PCWSTR(std::ptr::null()),
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-        );
+
+    // 2. Web URLs / URI schemes
+    if path.starts_with("http://") || path.starts_with("https://") || path.starts_with("mailto:") {
+        return shell_execute_checked(path, None, None, None)
+            .map_err(|code| format!("Could not open URL (Win32 error {})", code));
+    }
+
+    // 3. Local filesystem apps, shortcuts, files, and folders
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string());
+        return Err(format!("\"{}\" was moved or deleted", name));
+    }
+
+    let ext_lower = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let parent_dir = p.parent().map(|pp| pp.to_string_lossy().to_string());
+
+    // For `.lnk`, leave lpDirectory NULL so Windows honors the shortcut's own WorkingDirectory;
+    // for `.exe` and other files, set lpDirectory to the item's parent folder so relative assets work!
+    let exec_dir = if ext_lower == "lnk" || p.is_dir() {
+        None
+    } else {
+        parent_dir.as_deref()
+    };
+
+    match shell_execute_checked(path, None, None, exec_dir) {
+        Ok(()) => Ok(()),
+        Err(740) => {
+            // ERROR_ELEVATION_REQUIRED -> automatically prompt via UAC "runas"
+            shell_execute_checked(path, Some("runas"), None, exec_dir)
+                .map_err(|code| format!("Elevation failed (Win32 error {})", code))
+        }
+        Err(err_code) => {
+            // Fallback A: broken/quirky `.lnk` -> resolve target and launch directly
+            if ext_lower == "lnk" {
+                if let Some(target) = engine::utilities::resolve_lnk(p) {
+                    if target.exists() {
+                        let target_str = target.to_string_lossy().to_string();
+                        let target_dir = target.parent().map(|d| d.to_string_lossy().to_string());
+                        if shell_execute_checked(&target_str, None, None, target_dir.as_deref())
+                            .is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            // Fallback B: direct `CreateProcess` spawn for standalone `.exe` binaries
+            if ext_lower == "exe" {
+                let mut cmd = std::process::Command::new(p);
+                if let Some(ref d) = parent_dir {
+                    cmd.current_dir(d);
+                }
+                if cmd.spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string());
+            Err(format!("Could not open \"{}\" (error {})", name, err_code))
+        }
     }
 }
 
@@ -2193,7 +2565,7 @@ fn launch_url_with_engine(query: &str, engine_name: &str) {
         return;
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        launch_file(trimmed);
+        let _ = launch_file(trimmed);
         return;
     }
     let encoded = url_encode_query(trimmed);
@@ -2204,7 +2576,7 @@ fn launch_url_with_engine(query: &str, engine_name: &str) {
         "yahoo" => format!("https://search.yahoo.com/search?p={}", encoded),
         _ => format!("https://www.google.com/search?q={}", encoded),
     };
-    launch_file(&url);
+    let _ = launch_file(&url);
 }
 
 /// Securely executes only recognized, strictly whitelisted Windows system commands.
@@ -2480,7 +2852,7 @@ fn set_autostart_registry(enable: bool) -> Result<(), String> {
                     return Err(e.to_string());
                 }
             };
-            let path_str = format!("\"{}\"", exe_path.to_string_lossy());
+            let path_str = format!("\"{}\" --background", exe_path.to_string_lossy());
             let path_w: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
             let set_res = RegSetValueExW(
                 hkey,
