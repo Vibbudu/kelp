@@ -551,6 +551,11 @@ impl Indexer {
             if name.is_empty() || app_id.is_empty() {
                 continue;
             }
+            // Skip web-link Start Menu shortcuts (e.g. Git FAQs) masquerading as Store apps
+            let app_id_lower = app_id.to_lowercase();
+            if app_id_lower.starts_with("http://") || app_id_lower.starts_with("https://") {
+                continue;
+            }
             if crate::utilities::is_junk_start_menu_entry(&name, "\\Start Menu\\") {
                 continue;
             }

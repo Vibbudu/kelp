@@ -1214,6 +1214,26 @@ fn is_extension_allowed(ext_lower: &str, config: &crate::config::AppConfig) -> b
         .any(|e| e.eq_ignore_ascii_case(ext_lower))
 }
 
+/// Returns true if `path` is a Rust Cargo `target` directory or lies inside one
+/// (identified by a sibling `Cargo.toml` next to the `target` folder).
+/// Used by both WalkDir pruning and FileWatcher so `cargo build` never floods SQLite/RAM.
+pub fn is_inside_cargo_target(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Some(name) = p.file_name() {
+            if name.eq_ignore_ascii_case("target") {
+                if let Some(parent) = p.parent() {
+                    if parent.join("Cargo.toml").exists() {
+                        return true;
+                    }
+                }
+            }
+        }
+        cur = p.parent();
+    }
+    false
+}
+
 /// Fast single-pass filter for WalkDir entry pruning.
 /// When returning true for a directory, WalkDir will not descend into its children.
 pub fn should_exclude_dir_entry(
@@ -1317,6 +1337,10 @@ pub fn should_exclude_path(path: &Path, config: &crate::config::AppConfig) -> bo
     }
 
     if has_excluded_path_segment(&path_norm_lower, true) {
+        return true;
+    }
+
+    if is_inside_cargo_target(path) {
         return true;
     }
 
@@ -1455,6 +1479,17 @@ mod tests {
             .unwrap();
         assert!(should_exclude_dir_entry(&rust_target_entry, &config));
         assert!(!should_exclude_dir_entry(&normal_target_entry, &config));
+
+        // 2b. Deep nested file inside Cargo target must be caught by is_inside_cargo_target (used by FileWatcher!)
+        let nested_artifact = rust_target.join("release").join("build").join("fingerprint.json");
+        std::fs::create_dir_all(nested_artifact.parent().unwrap()).unwrap();
+        std::fs::write(&nested_artifact, "{}").unwrap();
+        assert!(is_inside_cargo_target(&nested_artifact));
+        assert!(should_exclude_path(&nested_artifact, &config));
+
+        let normal_file = normal_target.join("notes.txt");
+        std::fs::write(&normal_file, "keep").unwrap();
+        assert!(!is_inside_cargo_target(&normal_file));
 
         // 3. Compiler intermediates blocked while source files remain allowed
         assert!(!is_extension_allowed("rlib", &config));
